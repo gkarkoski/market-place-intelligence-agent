@@ -1,0 +1,123 @@
+# Marketplace Intelligence Agent — Architecture
+
+## 1. Context and goals
+A fictional marketplace has more listings than analysts can manually investigate. The agent proactively identifies underperforming listings, investigates potential causes, generates evidence-backed recommendations and schedules reassessment. The MVP uses 1,000 synthetic listings and runs locally at a target monetary cost of zero (provider quotas and hardware constraints apply). The long-term goal is unattended 24/7 operation with measurable productivity, quality and reliability. A 10x–50x improvement is an aspirational business target, not a guaranteed result.
+
+## 2. Approved decisions
+| Decision | Choice | Rationale |
+|---|---|---|
+| Language | Python 3.11+ | Learn agent internals and ecosystem |
+| Orchestration | Python-native loop | Transparent control, no agent framework |
+| LLM | Gemini first; local alternative | Free-tier target, portable architecture |
+| Persistence | SQLite | Low setup cost, local MVP |
+| Interface | CLI first, API later | Validate core behavior before transport |
+| Autonomy | Controlled | Evidence gathering and bounded internal actions |
+| Dataset | 1,000 synthetic listings | Reproducible experiments |
+
+No cloud deployment, vector database, multi-agent system or external marketplace integration is required for the MVP. Revisit only with demonstrated need and owner approval.
+
+## 3. Logical architecture
+```mermaid
+flowchart TD
+  CLI[CLI / future API] --> APP[Application services]
+  S[Scheduler] --> Q[(SQLite task queue)]
+  Q --> W[Worker]
+  W --> APP
+  APP --> A[Agent orchestrator]
+  A --> P[LLM provider interface]
+  P --> G[Gemini adapter]
+  P --> L[Local adapter]
+  A --> T[Validated tool registry]
+  T --> R[Read repositories]
+  R --> DB[(SQLite)]
+  A --> V[Result validation and policy]
+  V --> APP
+  APP --> DB
+  APP --> Q
+  APP --> H[Human review records]
+  A --> O[Logs and evaluation]
+```
+Domain owns entities and invariants. Application owns use cases, ports, policies and orchestration. Infrastructure implements provider, persistence and scheduler ports. CLI is a thin composition root. Evaluation is separate from runtime decision-making. Dependencies point inward.
+
+Target layout (create directories only as needed):
+```text
+src/marketplace_agent/
+  domain/
+  application/
+    agent/
+    tools/
+    interfaces/
+  infrastructure/
+    llm/
+    persistence/
+    scheduling/
+  evaluation/
+  config.py
+  main.py
+tests/unit/
+tests/integration/
+data/
+docs/
+pyproject.toml
+.env.example
+.gitignore
+README.md
+```
+
+## 4. Domain and synthetic data
+| Entity | Purpose |
+|---|---|
+| Listing, Category, Seller | Listing attributes, category and seller identity |
+| ListingMetrics | Time-windowed views, contacts and known sales (if available) |
+| Conversation, Message | Synthetic buyer/seller interactions and timestamps |
+| Investigation, Finding, Recommendation | Evidence-backed analysis and proposed actions |
+| AgentExecution | Run state, provider, timing, usage and failure metadata |
+| HumanReview | Review reason, status and disposition |
+| Task | Investigation or follow-up job, due time, lease and attempts |
+
+Use deterministic seeded generation, stable identifiers, valid foreign keys and coherent timestamps. Include healthy controls, overpriced listings, unanswered conversations, incomplete listings, low traffic, mixed causes and insufficient evidence. Keep ground-truth scenario labels separate from runtime-accessible data. Use fictional identifiers and text; no personal data. Seed exactly 1,000 listings, with related records as needed. Do not claim the synthetic distribution represents OLX.
+
+Metric definitions: contact rate = unique contacting buyers / views for a consistent window (undefined when views = 0); unanswered rate = unanswered eligible conversations / eligible conversations, using a configurable response window; price deviation = (listing price - comparable median) / comparable median, only when comparables are sufficiently similar and median > 0. Sales conversion is a separate metric only when sales are observed; contact rate is not a sale. Define windows and sample minimums in configuration; use category/condition/location comparability where synthetic attributes permit. Missing data must remain explicit.
+
+## 5. Agent loop and provider contract
+Use a typed provider-neutral request/response contract: messages/context, tool specifications and limits in; assistant content, normalized tool calls with unique IDs, finish reason and usage metadata out. Preserve provider-specific continuation metadata inside the adapter when required. Capability differences must be explicit; never silently fake tool support. Use native function calling where supported. A fake provider is mandatory for tests. Gemini model name is configuration, not a hard-coded assumption; verify available models and free-tier access before a live smoke test. Ollama and llama.cpp are distinct runtimes; implement the selected local adapter only after testing tool-call compatibility.
+
+Execution:
+1. Receive a task with listing ID, objective and execution budget.
+2. Build trusted instructions and scoped context; optionally load previous validated investigations.
+3. Ask the provider for a next tool call or final structured result.
+4. Validate tool name, schema, scope and budget; execute permitted read tools and return bounded results linked to call IDs.
+5. Repeat until a valid final result, a policy stop or exhausted budget. No predetermined all-tools sequence.
+6. Validate result structure and evidence references; persist investigation, review request and follow-up through application services transactionally and idempotently.
+7. Record metrics and terminal status. Route invalid or inconclusive results to review, not fabricated conclusions.
+
+Default proposed limits (configurable and subject to owner review): 8 model turns, 12 tool calls, 120 seconds per run, one concurrent worker initially, bounded output size and configurable provider token/request budgets. No unlimited loops. If token usage or pricing is unavailable, record unknown rather than zero. Enforce timeouts at I/O boundaries. A scheduler may run without a live LLM for deterministic candidate selection.
+
+## 6. Tool contracts and permission boundary
+| Tool / capability | Contract and permission |
+|---|---|
+| get_listing | Read scoped listing attributes |
+| get_listing_metrics | Read metrics for a bounded window |
+| get_market_comparison | Read comparable summary and sample size |
+| get_seller_metrics | Read scoped seller response statistics |
+| get_conversations | Read bounded, synthetic conversation data |
+| get_category_metrics | Read category benchmark and sample size |
+| get_previous_investigations | Read validated history for the listing |
+| save_investigation | Application-mediated validated write |
+| request_human_review | Application-mediated idempotent write |
+| schedule_follow_up | Application-mediated bounded scheduling |
+
+The final three capabilities are not unrestricted LLM tools. Prefer structured action proposals followed by deterministic policy enforcement. Reject cross-listing requests, invalid dates, arbitrary SQL, unregistered functions and excessive data requests. No real seller contact, price change, deletion or external action. Each finding references observed tool evidence, states uncertainty and separates observed facts from inferred causes. A final result includes listing ID, findings, evidence IDs, recommendations, review reason if applicable and optional follow-up proposal.
+
+## 7. Persistence, scheduling and 24/7 operation
+Use SQLite with explicit versioned schema migrations, foreign keys, short transactions, busy timeout and WAL where supported. Store timestamps in UTC. Persist investigations, tool evidence, executions and tasks; never store credentials. Keep synthetic dataset separate from evaluation labels at the access layer.
+
+Task lifecycle: pending -> running -> succeeded; transient failure -> pending with next due time; exhausted/permanent failure -> failed (reviewable). Use atomic task claim with lease, attempt counter and unique idempotency key. Recover expired leases; use claim token/fencing checks to prevent stale workers committing results. Persist result and terminal task state atomically where feasible. At-least-once execution is acceptable; duplicate business effects are not. No transaction should remain open during a model call.
+
+Scheduler scans eligible listings using deterministic configurable rules (minimum sample, benchmark gap, cooldown). Enqueue deduplicated tasks and due follow-ups. Worker polls with bounded idle delay and graceful shutdown; retries transient errors with bounded exponential backoff and jitter. Respect quotas, backpressure and budget exhaustion. Start with a single worker; SQLite is not a distributed queue. Continuous availability requires a running host/process supervisor; laptop sleep or shutdown stops execution. Docker is a later packaging step, not a guarantee of uptime.
+
+## 8. Evaluation and observability
+Structured logs: run/task/listing IDs, provider/model, tool name, durations, outcome, retry count, usage and error category. Avoid secrets and full prompts by default. Record wall-clock latency, throughput, failure rate, escalation rate, evidence validity, diagnosis precision/recall on held-out synthetic cases, and cost per successful investigation where known. Compare with a deterministic baseline and timed manual sample under equivalent quality requirements. Report throughput multiplier separately from human-hours saved; include review time, quotas, errors and cost assumptions. Do not infer causal impact from synthetic data or promise 10x–50x.
+
+## 9. Interface and evolution
+Proposed CLI commands: `seed`, `investigate --listing-id`, `scan`, `worker`, `review`, `evaluate`. Exact syntax may be refined during implementation. API later wraps existing use cases (no duplicate business logic), with input validation and explicit authorization before exposure. Local-only by default. Future migration to PostgreSQL, managed queue, cloud worker, RAG or multi-agent orchestration requires a documented bottleneck and owner approval.
