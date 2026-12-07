@@ -73,7 +73,7 @@ README.md
 | Investigation, Finding, Recommendation | Evidence-backed analysis and proposed actions |
 | AgentExecution | Run state, provider, timing, usage and failure metadata |
 | HumanReview | Review reason, status and disposition |
-| Task | Investigation or follow-up job, due time, lease and attempts |
+| Task | Investigation or follow-up job, due time, idempotency key, lease and attempts |
 
 Use deterministic seeded generation, stable identifiers, valid foreign keys and coherent timestamps. Include healthy controls, overpriced listings, unanswered conversations, incomplete listings, low traffic, mixed causes and insufficient evidence. Keep ground-truth scenario labels separate from runtime-accessible data. Use fictional identifiers and text; no personal data. Seed exactly 1,000 listings, with related records as needed. Do not claim the synthetic distribution represents OLX.
 
@@ -88,33 +88,37 @@ Execution:
 3. Ask the provider for a next tool call or final structured result.
 4. Validate tool name, schema, scope and budget; execute permitted read tools and return bounded results linked to call IDs.
 5. Repeat until a valid final result, a policy stop or exhausted budget. No predetermined all-tools sequence.
-6. Validate result structure and evidence references; persist investigation, review request and follow-up through application services transactionally and idempotently.
+6. Validate result structure, evidence references and whether the evidence supports the conclusions. Persist the investigation, review request and follow-up through application services transactionally and idempotently.
 7. Record metrics and terminal status. Route invalid or inconclusive results to review, not fabricated conclusions.
 
-Default proposed limits (configurable and subject to owner review): 8 model turns, 12 tool calls, 120 seconds per run, one concurrent worker initially, bounded output size and configurable provider token/request budgets. No unlimited loops. If token usage or pricing is unavailable, record unknown rather than zero. Enforce timeouts at I/O boundaries. A scheduler may run without a live LLM for deterministic candidate selection.
+Set a configurable LLM call limit per investigation and cap both LLM calls and investigation counts over a configurable period. Proposed defaults for a run are 8 model turns, 12 tool calls and 120 seconds. Start with one concurrent worker, bounded output size and configurable provider token/request budgets. No unlimited loops. If token usage or pricing is unavailable, record unknown rather than zero. Enforce timeouts at I/O boundaries.
 
 ## 6. Tool contracts and permission boundary
 | Tool / capability | Contract and permission |
 |---|---|
 | get_listing | Read scoped listing attributes |
 | get_listing_metrics | Read metrics for a bounded window |
-| get_market_comparison | Read comparable summary and sample size |
-| get_seller_metrics | Read scoped seller response statistics |
+| get_market_comparison | Read aggregate statistics and sample size for listings allowed by the investigation's comparability policy |
+| get_seller_metrics | Read permitted response aggregates for the investigated listing's seller |
 | get_conversations | Read bounded, synthetic conversation data |
-| get_category_metrics | Read category benchmark and sample size |
+| get_category_metrics | Read permitted benchmark aggregates and sample size for the investigated listing's category |
 | get_previous_investigations | Read validated history for the listing |
 | save_investigation | Application-mediated validated write |
 | request_human_review | Application-mediated idempotent write |
 | schedule_follow_up | Application-mediated bounded scheduling |
 
-The final three capabilities are not unrestricted LLM tools. Prefer structured action proposals followed by deterministic policy enforcement. Reject cross-listing requests, invalid dates, arbitrary SQL, unregistered functions and excessive data requests. No real seller contact, price change, deletion or external action. Each finding references observed tool evidence, states uncertainty and separates observed facts from inferred causes. A final result includes listing ID, findings, evidence IDs, recommendations, review reason if applicable and optional follow-up proposal.
+The final three capabilities use structured action proposals followed by deterministic policy enforcement. Each read tool declares its access scope. Reject out-of-scope listing requests, invalid dates, arbitrary SQL, unregistered functions and excessive data requests. Aggregate permissions authorize only the stated summaries and sample sizes. No real seller contact, price change, deletion or external action.
+
+A final result includes the listing ID, verifiable observations with supporting evidence IDs, hypotheses, recommendations, uncertainties, a review reason if applicable and an optional follow-up proposal. Validate whether cited evidence supports each conclusion. LLM confidence scores alone cannot authorize actions.
 
 ## 7. Persistence, scheduling and 24/7 operation
 Use SQLite with explicit versioned schema migrations, foreign keys, short transactions, busy timeout and WAL where supported. Store timestamps in UTC. Persist investigations, tool evidence, executions and tasks; never store credentials. Keep synthetic dataset separate from evaluation labels at the access layer.
 
-Task lifecycle: pending -> running -> succeeded; transient failure -> pending with next due time; exhausted/permanent failure -> failed (reviewable). Use atomic task claim with lease, attempt counter and unique idempotency key. Recover expired leases; use claim token/fencing checks to prevent stale workers committing results. Persist result and terminal task state atomically where feasible. At-least-once execution is acceptable; duplicate business effects are not. No transaction should remain open during a model call.
+Persist follow-ups in Phase 5 as tasks with a due time and a unique idempotency key. Phase 6 adds worker consumption, atomic claims with leases, expiration and recovery. Task lifecycle: pending -> running -> succeeded; transient failure -> pending with next due time; exhausted/permanent failure -> failed (reviewable). Track attempts and use claim token/fencing checks to prevent stale workers committing results. Persist result and terminal task state atomically where feasible. At-least-once execution is acceptable; duplicate business effects are not. No transaction should remain open during a model call.
 
-Scheduler scans eligible listings using deterministic configurable rules (minimum sample, benchmark gap, cooldown). Enqueue deduplicated tasks and due follow-ups. Worker polls with bounded idle delay and graceful shutdown; retries transient errors with bounded exponential backoff and jitter. Respect quotas, backpressure and budget exhaustion. Start with a single worker; SQLite is not a distributed queue. Continuous availability requires a running host/process supervisor; laptop sleep or shutdown stops execution. Docker is a later packaging step, not a guarantee of uptime.
+The scheduler periodically scans listings and creates deduplicated tasks using deterministic configurable rules (minimum sample, benchmark gap, cooldown). Candidate discovery makes no LLM calls. The worker consumes and processes queued investigations and due follow-ups. It polls with bounded idle delay, shuts down gracefully and retries transient errors with bounded exponential backoff and jitter. Respect quotas, backpressure and budget exhaustion. Start with a single worker; SQLite is not a distributed queue.
+
+The Phase 6 unattended demonstration runs locally for a bounded duration with the fake LLM provider. Continuous operation with a real provider requires owner approval of the Phase 7 reliability criteria. Continuous availability requires a running host/process supervisor; laptop sleep or shutdown stops execution. Docker is a later packaging step, not a guarantee of uptime.
 
 ## 8. Evaluation and observability
 Structured logs: run/task/listing IDs, provider/model, tool name, durations, outcome, retry count, usage and error category. Avoid secrets and full prompts by default. Record wall-clock latency, throughput, failure rate, escalation rate, evidence validity, diagnosis precision/recall on held-out synthetic cases, and cost per successful investigation where known. Compare with a deterministic baseline and timed manual sample under equivalent quality requirements. Report throughput multiplier separately from human-hours saved; include review time, quotas, errors and cost assumptions. Do not infer causal impact from synthetic data or promise 10x–50x.

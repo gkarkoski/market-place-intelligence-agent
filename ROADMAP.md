@@ -1,9 +1,11 @@
 # Marketplace Intelligence Agent — Roadmap
 
-All phases are initially pending. The architectural decisions are approved; implementation has not started. The owner authorizes one phase at a time. Do not interpret this roadmap as permission to implement everything. Each phase requires tests, a demonstration, a report of limitations and explicit owner approval before proceeding.
+The owner authorizes one phase at a time. Phases without a recorded status are pending. Each phase requires tests, a demonstration, a report of limitations and explicit owner approval before proceeding.
 
 ## Phase 0 — Repository and environment
-**Deliverables:** inspect existing repo; initialize only if necessary; create minimal installable Python package, pyproject.toml, .gitignore, .env.example, README with setup commands, pytest smoke test and CLI help. Preserve the three planning documents. No real API calls or credentials.
+**Status:** awaiting review. Verified on Windows PowerShell with the installed CPython 3.12.10: editable installation, CLI help, offline pytest smoke test and Git ignore rules.
+
+**Deliverables:** inspect existing repo; initialize only if necessary; create minimal installable Python package, pyproject.toml, pinned development constraints, .gitignore, .env.example, README with setup commands, pytest smoke test and CLI help. Keep AGENTS.md, ARCHITECTURE.md and ROADMAP.md tracked in Git. No real API calls or credentials.
 **Acceptance:** local virtual environment setup documented for Windows PowerShell; package installs; CLI help works; pytest passes offline; secrets and generated artifacts ignored. Explain package layout and dependency choices.
 
 ## Phase 1 — Provider abstraction and Gemini smoke test
@@ -16,23 +18,23 @@ All phases are initially pending. The architectural decisions are approved; impl
 
 ## Phase 3 — Read tools and agent loop
 **Deliverables:** typed tool registry, scoped read tools for listing, metrics, comparables, seller, conversations and category; bounded provider-driven loop; evidence identifiers and structured final response. CLI investigate command. Use fake provider first; live run optional.
-**Acceptance:** scripted fake-provider tests show different tool sequences based on evidence; invalid arguments, unknown tools, cross-listing access, malformed output and iteration exhaustion handled; no fixed all-tools pipeline; no unmediated writes. Demonstrate one healthy and one underperforming listing. Explain model/tool/application responsibilities.
+**Acceptance:** scripted fake-provider tests show different tool sequences based on evidence; invalid arguments, unknown tools, out-of-scope listing access, malformed output and iteration exhaustion handled; seller, category and comparable-listing aggregates require explicit scope permissions; no fixed all-tools pipeline; no unmediated writes. Demonstrate one healthy and one underperforming listing. Explain model/tool/application responsibilities.
 
 ## Phase 4 — Investigation policy and validated decisions
-**Deliverables:** objective-specific prompt, evidence validation, configurable benchmark/sample rules, findings and recommendations, explicit uncertainty and review criteria. Treat tool content as untrusted. Use structured proposals for internal actions, not unrestricted write tools.
-**Acceptance:** tests cover multiple plausible causes, insufficient evidence, contradictory data and prompt injection attempts; invalid evidence references rejected; recommendations do not claim causation without evidence; no marketplace mutation. Explain why deterministic policy is outside the model.
+**Deliverables:** objective-specific prompt, evidence validation, configurable benchmark/sample rules, structured observations, hypotheses, recommendations and uncertainties, and review criteria. Treat tool content as untrusted. Use structured proposals for internal actions, not unrestricted write tools.
+**Acceptance:** tests cover multiple plausible causes, insufficient evidence, contradictory data and prompt injection attempts; invalid evidence references and unsupported conclusions are rejected; LLM confidence scores alone cannot authorize actions; no marketplace mutation. Explain why deterministic policy is outside the model.
 
 ## Phase 5 — Persistent memory and internal actions
-**Deliverables:** store executions, evidence, investigations, recommendations and human review records; retrieve previous investigations; persist follow-up proposals as due tasks; transactional idempotent writes. CLI review listing and history retrieval.
+**Deliverables:** store executions, evidence, investigations, recommendations and human review records; retrieve previous investigations; persist approved follow-up proposals as tasks with a due time and an idempotency key; transactional idempotent writes. CLI review listing and history retrieval.
 **Acceptance:** restart retains history; duplicate execution/task does not duplicate business effects; invalid proposals rejected; history scoped to listing; no vector database unless separately approved. Explain working state versus persistent memory.
 
 ## Phase 6 — Proactive scheduler and worker (24/7 design)
-**Deliverables:** deterministic candidate scan, durable SQLite queue, atomic claims with leases and fencing, worker polling, bounded retries, recovery and graceful shutdown; CLI scan and worker commands; due follow-ups. Single worker initially.
-**Acceptance:** new work discovered without user prompt; simulated crash and expired lease recover; stale worker cannot commit; duplicates suppressed; transient failures retry, permanent failures become reviewable; quotas and idle behavior respected. Demonstrate unattended local execution and document that host uptime is required. Explain at-least-once semantics.
+**Deliverables:** scheduler for periodic deterministic candidate scans and task creation without LLM calls; worker to consume the durable SQLite queue and process investigations and due follow-ups; atomic claims, leases, expiration, fencing, recovery, bounded retries and graceful shutdown; CLI scan and worker commands. Single worker initially.
+**Acceptance:** new work discovered without user prompt or LLM calls; simulated crash and expired lease recover; stale worker cannot commit; duplicates suppressed; transient failures retry, permanent failures become reviewable; quotas and idle behavior respected. Demonstrate unattended local execution for a bounded duration with the fake LLM provider and document that host uptime is required. Explain at-least-once semantics.
 
 ## Phase 7 — Reliability, guardrails and observability
-**Deliverables:** centralized budgets, timeouts, retry policy, structured logs, run/task correlation, provider usage and rate-limit handling; review and failure inspection; secure configuration. Add any remaining safeguards required by earlier phases before enabling unattended runs.
-**Acceptance:** offline tests cover timeout, budget exhaustion, malformed calls, injection, duplicate tasks, retry limits and graceful shutdown; no secrets in logs; failures visible and recoverable; unknown costs reported as unknown. Demonstrate failure scenarios and explain operational tradeoffs.
+**Deliverables:** centralized budgets with configurable LLM call ceilings per investigation and per period, and an investigation ceiling per period; timeouts, retry policy, structured logs, run/task correlation, provider usage and rate-limit handling; review and failure inspection; secure configuration.
+**Acceptance:** offline tests cover timeout, per-investigation and per-period budget exhaustion, malformed calls, injection, duplicate tasks, retry limits and graceful shutdown; no secrets in logs; failures visible and recoverable; unknown costs reported as unknown. Demonstrate failure scenarios and explain operational tradeoffs. Continuous operation with a real provider requires owner approval of these reliability criteria.
 
 ## Phase 8 — Evaluation, productivity and ROI
 **Deliverables:** held-out synthetic evaluation cases, deterministic baseline, optional bounded live evaluation, quality metrics, latency, throughput, human review time and cost tracking. CLI evaluate command and reproducible report.
