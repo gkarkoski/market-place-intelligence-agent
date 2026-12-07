@@ -31,3 +31,6 @@ __pycache__/
 *.sqlite3-wal
 *.log
 *.log.*
+/data/evaluation/ground-truth.json
+/data/evaluation/.ground-truth-*.tmp
+/data/dataset-quality.json

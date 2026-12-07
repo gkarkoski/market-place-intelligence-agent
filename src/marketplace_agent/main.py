@@ -1,10 +1,12 @@
 """Command-line entry point for the Marketplace Intelligence Agent."""
 
 import argparse
+import sqlite3
 import sys
 from collections.abc import Sequence
 
 from marketplace_agent.application.interfaces.llm import ProviderError, ProviderErrorCode
+from marketplace_agent.marketplace_cli import add_marketplace_commands
 from marketplace_agent.provider_smoke import run_provider_smoke
 
 
@@ -19,9 +21,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         "provider-smoke", help="Run the two-turn LLM provider smoke test.", allow_abbrev=False,
     )
     smoke.add_argument("--live", action="store_true", help="Allow requests to Gemini.")
+    add_marketplace_commands(subparsers)
     args = parser.parse_args(argv)
     if args.command is None:
         parser.print_help()
+        return 0
+
+    if hasattr(args, "marketplace_handler"):
+        try:
+            args.marketplace_handler(args)
+        except (OSError, ValueError, sqlite3.Error, OverflowError) as error:
+            print(f"Marketplace command failed: {error}", file=sys.stderr)
+            return 1
         return 0
 
     try:

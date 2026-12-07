@@ -1,6 +1,6 @@
 # Marketplace Intelligence Agent
 
-A portfolio project for investigating conversion bottlenecks in a fictional marketplace using synthetic data. The current release provides a provider-neutral LLM contract and a two-turn smoke command. Investigation features are planned in `ROADMAP.md`.
+A portfolio project for investigating conversion bottlenecks in a fictional marketplace using synthetic data. The current release provides a provider-neutral LLM contract, a two-turn smoke command, and a reproducible SQLite marketplace. Investigation features are planned in `ROADMAP.md`.
 
 ## Setup on Windows PowerShell
 
@@ -80,3 +80,20 @@ Provider smoke passed (gemini).
 - The tests exercise the fake provider, CLI, settings and Gemini's wire requests. Gemini adapter tests inject a mock HTTP transport and the suite blocks socket connections.
 
 The repository tracks `AGENTS.md`, `ARCHITECTURE.md`, `ROADMAP.md` and the placeholder-only `.env.example`. Keep local credentials in `.env`.
+
+## Synthetic marketplace and SQLite
+
+Run from the repository root in PowerShell. The seed creates 1,000 listings across 250 sellers and eight categories, along with 56 global days of synthetic history. Business text is written in Brazilian Portuguese and prices are stored as BRL cents.
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -m marketplace_agent.main seed
+$listings = .\.venv\Scripts\python.exe -X utf8 -m marketplace_agent.main listings --limit 3 | ConvertFrom-Json
+$listingId = $listings[0].id
+.\.venv\Scripts\python.exe -X utf8 -m marketplace_agent.main listing --listing-id $listingId
+.\.venv\Scripts\python.exe -X utf8 -m marketplace_agent.main metrics --listing-id $listingId --response-hours 48 --min-comparables 5
+.\.venv\Scripts\python.exe -X utf8 -m marketplace_agent.main dataset-quality --output data/dataset-quality.json
+```
+
+The default database is `data/marketplace.sqlite3`. The `seed` and `dataset-quality` commands use the separate `data/evaluation/ground-truth.json` file. Use `--db` and `--ground-truth` to select other paths. Repeating `seed` for the same dataset verifies its fingerprint and reuses the database. If evaluation export fails after SQLite commits, rerun the same seed to recover the export. Conflicting identities or files require a separate path.
+
+The seed defaults to `--seed 42 --reference-date 2026-12-01`, an exclusive UTC cutoff. Use `metrics --start YYYY-MM-DD --end YYYY-MM-DD` for a half-open UTC day window. With explicit dates, the cutoff defaults to midnight UTC at `--end`. Supply `--as-of` to choose a different cutoff at or after `--end` and no later than the snapshot. A later cutoff can mature more conversations and admit more comparable listings. With neither a date window nor a cutoff, metrics use the 28 days preceding the snapshot. The response SLA defaults to 48 hours, and the benchmark minimum defaults to five other comparable offers. `dataset-quality` audits the full 56-day range, compares the evaluation fingerprint, and reports the actual distribution and integrity checks. These commands require no API key and make no model calls. See [the Phase 2 data model](docs/phase-2-data-model.md) for the schema and definitions.

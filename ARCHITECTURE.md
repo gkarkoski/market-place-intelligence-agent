@@ -68,6 +68,7 @@ README.md
 | Entity | Purpose |
 |---|---|
 | Listing, Category, Seller | Listing attributes, category and seller identity |
+| ProductFamily | Comparable product specifications within a category |
 | ListingMetrics | Time-windowed views, contacts and known sales (if available) |
 | Conversation, Message | Synthetic buyer/seller interactions and timestamps |
 | Investigation, Finding, Recommendation | Evidence-backed analysis and proposed actions |
@@ -77,7 +78,7 @@ README.md
 
 Use deterministic seeded generation, stable identifiers, valid foreign keys and coherent timestamps. Include healthy controls, overpriced listings, unanswered conversations, incomplete listings, low traffic, mixed causes and insufficient evidence. Keep ground-truth scenario labels separate from runtime-accessible data. Use fictional identifiers and text; no personal data. Seed exactly 1,000 listings, with related records as needed. Do not claim the synthetic distribution represents OLX.
 
-Metric definitions: contact rate = unique contacting buyers / views for a consistent window (undefined when views = 0); unanswered rate = unanswered eligible conversations / eligible conversations, using a configurable response window; price deviation = (listing price - comparable median) / comparable median, only when comparables are sufficiently similar and median > 0. Sales conversion is a separate metric only when sales are observed; contact rate is not a sale. Define windows and sample minimums in configuration; use category/condition/location comparability where synthetic attributes permit. Missing data must remain explicit.
+Contact rate is unique contacting buyers divided by views for a consistent window with complete view coverage and positive views. Response metrics distinguish on-time replies, late replies, no reply observed before the cutoff, and SLA breaches. The denominator is conversations whose SLA deadline strictly precedes the cutoff. Each rate is undefined when the denominator is zero. Price deviation is `(listing price - comparable median) / comparable median` when the sample meets its configured minimum and the median is positive. Phase 2 compares offers published before the cutoff in the same product family, category, condition and region, excluding the subject listing. A product family represents equivalent specifications within a category. Price comparisons use static snapshot asking prices. Sales coverage is independent from view coverage, and a buyer contact does not establish a sale. See [the Phase 2 data model](docs/phase-2-data-model.md) for the full metric contract.
 
 ## 5. Agent loop and provider contract
 Use a typed provider-neutral request/response contract: messages/context, tool specifications and limits in; assistant content, normalized tool calls with unique IDs, finish reason and usage metadata out. Preserve provider-specific continuation metadata inside the adapter when required. Capability differences must be explicit; never silently fake tool support. Use native function calling where supported. A fake provider is mandatory for tests. Gemini model name is configuration, not a hard-coded assumption; verify available models and free-tier access before a live smoke test. Ollama and llama.cpp are distinct runtimes; implement the selected local adapter only after testing tool-call compatibility.
