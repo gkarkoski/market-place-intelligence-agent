@@ -9,7 +9,7 @@ The owner authorizes one phase at a time. Phases without a recorded status are p
 **Acceptance:** local virtual environment setup documented for Windows PowerShell; package installs; CLI help works; pytest passes offline; secrets and generated artifacts ignored. Explain package layout and dependency choices.
 
 ## Phase 1 — Provider abstraction and Gemini smoke test
-**Status:** awaiting review. On Windows with Python 3.12.10, 43 offline tests passed with the Gemini extra. The base installation passed 15 tests and skipped the optional adapter module. The fake provider smoke passed without the SDK. Live Gemini smoke: not run.
+**Status:** approved (completed). The offline suite was rerun on Windows with Python 3.12.10 and passed all 43 tests. The fake provider smoke was previously verified without the SDK. The maintainer ran the live smoke test with `gemini-3.1-flash-lite` and reported `Provider smoke passed (gemini).` The command and observed output are recorded in the [README](README.md#phase-1-smoke-test-evidence).
 
 **Deliverables:** typed provider interface and normalized tool-call/result contracts, deterministic fake provider, Gemini adapter with configurable model, timeout and error mapping; optional opt-in live smoke command. Verify available free-tier model and SDK behavior before choosing a model. Never enable billing. If unavailable, report blocker and propose Ollama or llama.cpp with tool-capable model; do not silently switch.
 **Acceptance:** fake provider tests pass; malformed responses and provider failures handled; optional live test result explicitly reported as passed, failed or not run. No API key in source or logs. Explain provider abstraction and native tool calling.

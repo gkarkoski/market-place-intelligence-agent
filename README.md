@@ -54,6 +54,18 @@ Expect `Provider smoke passed (gemini).` The command checks the selected model's
 | `LLM_MAX_OUTPUT_TOKENS` | `1024` | Output limit for each generation request, from 1 through 4096. |
 | `GEMINI_API_KEY` | Unset | Required only for Gemini. |
 
+### Phase 1 smoke test evidence
+
+The maintainer ran the command below with `LLM_PROVIDER=gemini` and `LLM_MODEL=gemini-3.1-flash-lite` and reported the following result. Latency and token usage were not recorded.
+
+```powershell
+.\.venv\Scripts\python.exe -m marketplace_agent.main provider-smoke --live
+```
+
+```text
+Provider smoke passed (gemini).
+```
+
 ## Provider contract and conversation state
 
 - A provider instance owns one conversation and handles one turn at a time. `generate()` sends a single turn. `close()` releases the context and prevents further turns on that instance. The context is held in memory and is lost when the process exits.
