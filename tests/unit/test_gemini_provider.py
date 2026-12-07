@@ -1,6 +1,7 @@
 import json
 from collections import deque
 from collections.abc import Callable, Iterator
+from pathlib import Path
 
 import pytest
 
@@ -22,6 +23,7 @@ pytest.importorskip("google.genai", reason="The Gemini extra is optional.")
 from google.genai import types
 
 from marketplace_agent.infrastructure.llm.gemini import GeminiProvider
+from marketplace_agent.main import main
 
 _FIXTURE = ToolDefinition("read_fixture", "Read test data.", {
     "type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"],
@@ -268,6 +270,27 @@ def test_model_without_generation_support_is_rejected(provider_factory) -> None:
     }))
     with pytest.raises(ProviderError, match="unsupported_capability"):
         provider.verify_model(1.25)
+
+
+def test_explicit_smoke_command_uses_three_requests_on_mock_transport(
+    provider_factory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys,
+) -> None:
+    provider, exchange = provider_factory(
+        httpx2.Response(200, json={"supportedGenerationMethods": ["generateContent"]}),
+        httpx2.Response(200, json=_turn([{"functionCall": {
+            "id": "native-1", "name": "read_fixture", "args": {"code": "smoke"},
+        }}])),
+        httpx2.Response(200, json=_turn([{"text": "violet-4242"}])),
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("LLM_MODEL", "fixture-model")
+    monkeypatch.setenv("GEMINI_API_KEY", "fixture-secret")
+    monkeypatch.setattr("marketplace_agent.infrastructure.llm.gemini.GeminiProvider", lambda *_: provider)
+    assert main(["provider-smoke", "--live"]) == 0
+    assert capsys.readouterr().out == "Provider smoke passed (gemini).\n"
+    assert [request.method for request in exchange.requests] == ["GET", "POST", "POST"]
+    assert provider._client is None
 
 
 def test_sdk_does_not_follow_redirects(provider_factory) -> None:
