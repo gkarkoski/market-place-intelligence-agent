@@ -5,6 +5,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from math import ceil, isfinite
+from re import fullmatch
 from typing import TypeVar
 
 import google.genai as genai
@@ -12,11 +13,13 @@ import httpx2
 from google.genai import errors, types
 
 from marketplace_agent.application.interfaces.llm import (
+    CapabilityCheck,
     FinishReason,
     LlmRequest,
     LlmResponse,
     ProviderError,
     ProviderErrorCode,
+    ProviderStage,
     TokenUsage,
     ToolCall,
     ToolChoice,
@@ -30,6 +33,16 @@ _TOOL_MODES = {ToolChoice.AUTO: "AUTO", ToolChoice.REQUIRED: "ANY", ToolChoice.N
 _BLOCKED_REASONS = {
     "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MODEL_ARMOR",
 }
+_PROVIDER_STATUSES = {
+    "OK", "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED", "NOT_FOUND", "ALREADY_EXISTS",
+    "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "FAILED_PRECONDITION", "ABORTED", "OUT_OF_RANGE",
+    "UNIMPLEMENTED", "INTERNAL", "UNAVAILABLE", "DATA_LOSS", "UNAUTHENTICATED",
+}
+_GENERATE_ACTION = "generateContent"
+_TIMEOUT_CATEGORIES = {
+    httpx2.ConnectTimeout: "connect_timeout", httpx2.ReadTimeout: "read_timeout",
+    httpx2.WriteTimeout: "write_timeout", httpx2.PoolTimeout: "pool_timeout",
+}
 
 
 def _http_options(timeout_seconds: float) -> types.HttpOptions:
@@ -39,7 +52,7 @@ def _http_options(timeout_seconds: float) -> types.HttpOptions:
     )
 
 
-def _api_error(error: errors.APIError) -> ProviderError:
+def _api_error(error: errors.APIError, stage: ProviderStage) -> ProviderError:
     body = error.details if isinstance(error.details, dict) else {}
     envelope = body.get("error", body)
     details = envelope.get("details", []) if isinstance(envelope, dict) else []
@@ -61,8 +74,8 @@ def _api_error(error: errors.APIError) -> ProviderError:
     else:
         code = ProviderErrorCode.INVALID_REQUEST
 
-    header = error.response.headers.get("retry-after") if error.response is not None else None
-    retry_after = _retry_after(header)
+    headers = error.response.headers if error.response is not None else {}
+    retry_after = _retry_after(headers.get("retry-after"))
     if retry_after is None:
         for entry in entries:
             if entry.get("@type") == "type.googleapis.com/google.rpc.RetryInfo":
@@ -71,7 +84,28 @@ def _api_error(error: errors.APIError) -> ProviderError:
                     retry_after = _retry_after(delay[:-1])
                     if retry_after is not None:
                         break
-    return ProviderError(code, retry_after_seconds=retry_after)
+    request_id = None
+    sent_key = None
+    if isinstance(error.response, httpx2.Response):
+        try:
+            sent_key = error.response.request.headers.get("x-goog-api-key")
+        except RuntimeError:
+            # Some SDK exceptions have a detached response object.
+            pass
+    for header in ("x-request-id", "x-goog-request-id", "x-goog-request-uuid"):
+        value = headers.get(header)
+        if value and value != sent_key and fullmatch(
+            r"[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", value,
+        ):
+            request_id = value
+            break
+    status = error.status
+    return ProviderError(
+        code, retry_after_seconds=retry_after, stage=stage, category="http_error",
+        http_status=error.response.status_code if error.response is not None else None,
+        provider_status=status if isinstance(status, str) and status in _PROVIDER_STATUSES else None,
+        request_id=request_id,
+    )
 
 
 def _retry_after(value: str | None) -> float | None:
@@ -90,17 +124,20 @@ def _retry_after(value: str | None) -> float | None:
     return max(0.0, delay) if isfinite(delay) else None
 
 
-def _call_sdk(operation: Callable[[], T]) -> T:
+def _call_sdk(operation: Callable[[], T], stage: ProviderStage) -> T:
     try:
         return operation()
     except errors.APIError as exception:
-        failure = _api_error(exception)
-    except httpx2.TimeoutException:
-        failure = ProviderError(ProviderErrorCode.TIMEOUT)
+        failure = _api_error(exception, stage)
+    except httpx2.TimeoutException as exception:
+        failure = ProviderError(
+            ProviderErrorCode.TIMEOUT, stage=stage,
+            category=_TIMEOUT_CATEGORIES.get(type(exception), "transport_timeout"),
+        )
     except httpx2.TransportError:
-        failure = ProviderError(ProviderErrorCode.UNAVAILABLE)
+        failure = ProviderError(ProviderErrorCode.UNAVAILABLE, stage=stage, category="transport_error")
     except ValueError:
-        failure = ProviderError(ProviderErrorCode.INVALID_RESPONSE)
+        failure = ProviderError(ProviderErrorCode.INVALID_RESPONSE, stage=stage, category="sdk_validation")
     # Raise outside the SDK exception handler so the raw error is not chained.
     raise failure
 
@@ -137,7 +174,7 @@ class GeminiProvider:
                 api_version="v1beta",
                 client_args={"transport": transport, "follow_redirects": False},
             ),
-        ))
+        ), ProviderStage.CONFIGURATION)
         self._conversation = Conversation()
         self._history: list[types.Content] = []
         self._declarations: list[types.FunctionDeclaration] = []
@@ -146,18 +183,37 @@ class GeminiProvider:
         self._native_ids: set[str] = set()
         self._call_count = 0
 
-    def verify_model(self, timeout_seconds: float) -> None:
+    def verify_model(self, timeout_seconds: float) -> CapabilityCheck:
         if self._client is None:
             raise ProviderError(ProviderErrorCode.INVALID_REQUEST)
         models = self._client.models
-        model = _call_sdk(lambda: models.get(
-            model=self._model,
-            config=types.GetModelConfig(http_options=_http_options(timeout_seconds)),
-        ))
-        if "generateContent" not in (model.supported_actions or ()):
-            raise ProviderError(ProviderErrorCode.UNSUPPORTED_CAPABILITY)
+        try:
+            model = _call_sdk(lambda: models.get(
+                model=self._model,
+                config=types.GetModelConfig(http_options=_http_options(timeout_seconds)),
+            ), ProviderStage.METADATA_LOOKUP)
+        except ProviderError as error:
+            error.capability = CapabilityCheck(_GENERATE_ACTION, "unknown")
+            raise
+        actions = model.supported_actions
+        if actions is None or _GENERATE_ACTION not in actions:
+            check = CapabilityCheck(_GENERATE_ACTION, "unknown" if actions is None else "unsupported")
+            raise ProviderError(
+                ProviderErrorCode.UNSUPPORTED_CAPABILITY, stage=ProviderStage.CAPABILITY_VALIDATION,
+                category="capability_check", capability=check,
+            )
+        return CapabilityCheck(_GENERATE_ACTION, "supported")
 
     def generate(self, request: LlmRequest) -> LlmResponse:
+        stage = ProviderStage.CONTINUATION if request.continuation is not None else ProviderStage.INITIAL_GENERATION
+        try:
+            return self._generate(request, stage)
+        except ProviderError as error:
+            if error.stage is None:
+                error.stage = stage
+            raise
+
+    def _generate(self, request: LlmRequest, stage: ProviderStage) -> LlmResponse:
         results = self._conversation.prepare(request)
         if self._client is None:
             raise ProviderError(ProviderErrorCode.INVALID_REQUEST)
@@ -187,7 +243,7 @@ class GeminiProvider:
         models = self._client.models
         raw = _call_sdk(lambda: models.generate_content(
             model=self._model, contents=contents, config=config,
-        ))
+        ), stage)
         response, content, calls = self._normalize_response(raw)
         response = self._conversation.accept(response)
         if response.continuation is None:
@@ -274,4 +330,4 @@ class GeminiProvider:
         self._call_count = 0
         client, self._client = self._client, None
         if client is not None:
-            _call_sdk(client.close)
+            _call_sdk(client.close, ProviderStage.CLOSE)

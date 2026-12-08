@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+from math import isfinite
 from typing import Literal, Protocol, TypeAlias
 
 JsonValue: TypeAlias = "str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]"
@@ -29,19 +30,71 @@ class ProviderErrorCode(StrEnum):
     AUTHENTICATION = "authentication"
     ACCESS_DENIED = "access_denied"
     TIMEOUT = "timeout"
+    CONTEXT_LIMIT = "context_limit"
+    GENERATION_LIMIT = "generation_limit"
     RATE_LIMIT = "rate_limit"
     UNAVAILABLE = "unavailable"
     INVALID_RESPONSE = "invalid_response"
+
+
+class ProviderStage(StrEnum):
+    CONFIGURATION = "configuration"
+    METADATA_LOOKUP = "metadata_lookup"
+    CAPABILITY_VALIDATION = "capability_validation"
+    INITIAL_GENERATION = "initial_generation"
+    CONTINUATION = "continuation"
+    CLOSE = "close"
+
+
+@dataclass(frozen=True, slots=True)
+class CapabilityCheck:
+    required: str
+    outcome: Literal["supported", "unsupported", "unknown"]
+
+
+@dataclass(frozen=True, slots=True)
+class HttpDiagnostic:
+    route: str | None
+    transport_stage: str
+    elapsed_ms: float
+    exception_type: str | None = None
+    errno: int | None = None
+    winerror: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderDiagnostic:
+    error_code: ProviderErrorCode
+    stage: ProviderStage
+    category: str
+    retryable: bool
+    retry_after_seconds: float | None
+    http_status: int | None
+    provider_status: str | None
+    request_id: str | None
+    capability: CapabilityCheck | None
+    http: HttpDiagnostic | None = None
 
 
 class ProviderError(Exception):
     """A normalized failure whose message is safe to display."""
 
     def __init__(
-        self, code: ProviderErrorCode, *, retry_after_seconds: float | None = None
+        self, code: ProviderErrorCode, *, retry_after_seconds: float | None = None,
+        stage: ProviderStage | None = None, category: str | None = None,
+        http_status: int | None = None, provider_status: str | None = None,
+        request_id: str | None = None, capability: CapabilityCheck | None = None,
+        http: HttpDiagnostic | None = None,
     ) -> None:
         self.code = code
         self.retry_after_seconds = retry_after_seconds
+        self.stage = stage
+        self._category = category
+        self._http_status = http_status
+        self._provider_status = provider_status
+        self._request_id = request_id
+        self.capability = capability
+        self._http = http
         super().__init__(code.value)
 
     @property
@@ -51,6 +104,15 @@ class ProviderError(Exception):
             ProviderErrorCode.RATE_LIMIT,
             ProviderErrorCode.UNAVAILABLE,
         }
+
+    def diagnostic(self, stage: ProviderStage, *, capability: CapabilityCheck | None = None) -> ProviderDiagnostic:
+        retry_after = self.retry_after_seconds
+        if retry_after is not None and (not isfinite(retry_after) or retry_after < 0):
+            retry_after = None
+        return ProviderDiagnostic(
+            self.code, self.stage or stage, self._category or "provider_error", self.retryable, retry_after,
+            self._http_status, self._provider_status, self._request_id, self.capability or capability, self._http,
+        )
 
 
 class ContinuationRef:
