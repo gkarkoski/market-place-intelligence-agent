@@ -9,26 +9,90 @@ The CLI runs a read-only investigation against a reproducible synthetic SQLite d
 This diagram shows the live Ollama path I validated in the proof of concept. `--collection-rounds 2` enables separate collection and synthesis. The standard investigation loop remains available and is the path used by Fake and Gemini.
 
 ```mermaid
-flowchart TD
-    CLI[CLI] --> CONTROL
+---
+config:
+  flowchart:
+    nodeSpacing: 45
+    rankSpacing: 65
+    padding: 25
+    diagramPadding: 30
+    wrappingWidth: 220
+    htmlLabels: false
+---
+flowchart LR
+    CLI["CLI"]
 
-    subgraph SERVICE[Investigation service]
+    subgraph SERVICE["Investigation Service"]
         direction TB
-        CONTROL[Resolve scope and enforce budgets] --> COLLECTION[Autonomous evidence collection]
-        COLLECTION -->|Requested tools| TOOLS[Validate calls and execute scoped reads]
-        TOOLS -.->|Another round if needed| COLLECTION
-        TOOLS -->|Collection ends| FACTS[Prepare deterministic facts]
-        COLLECTION -->|No tools requested| FACTS
-        FACTS --> SYNTHESIS[Dedicated LLM synthesis]
-        SYNTHESIS --> VALIDATION[Validate JSON and evidence references]
-        VALIDATION --> SUFFICIENCY[Check minimum cited evidence]
+
+        CONTROL["Budget and Scope Control"]
+        COLLECTION["Autonomous Evidence Collection"]
+        TOOLS["Validate and Execute Scoped Reads"]
+        FACTS["Deterministic Fact Preparation"]
+        SYNTHESIS["Dedicated LLM Synthesis"]
+        VALIDATION["Output and Evidence Validation"]
+        SUFFICIENCY["Evidence Sufficiency Assessment"]
+
+        CONTROL --> COLLECTION
+        COLLECTION -->|Tool requests| TOOLS
+        TOOLS -.->|More reads| COLLECTION
+        TOOLS -->|Evidence| FACTS
+        FACTS --> SYNTHESIS
+        SYNTHESIS --> VALIDATION
+        VALIDATION --> SUFFICIENCY
     end
 
-    TOOLS <-->|Read-only queries and results| SQLITE[(Synthetic SQLite)]
-    COLLECTION <-->|Tool calls and results| PROVIDER[Provider protocol]
-    SYNTHESIS <-->|Structured response without tools| PROVIDER
-    PROVIDER <--> OLLAMA[Local Ollama]
-    SUFFICIENCY --> RESULT[Analysis, evidence, status and optional trace]
+    subgraph INFRA["Infrastructure"]
+        direction TB
+
+        PROVIDER["Provider Protocol"]
+        FAKE["Fake"]
+        OLLAMA["Ollama"]
+        GEMINI["Gemini"]
+        DB[("Synthetic SQLite")]
+
+        PROVIDER --> FAKE
+        PROVIDER --> OLLAMA
+        PROVIDER --> GEMINI
+    end
+
+    CLI --> CONTROL
+
+    COLLECTION <-->|Tool calling| PROVIDER
+    SYNTHESIS <-->|No tools| PROVIDER
+    TOOLS <-->|Read-only| DB
+
+    SUFFICIENCY --> RESULT["Analysis, Evidence, Status and Optional Trace"]
+
+    subgraph LEGEND["Legend"]
+        direction TB
+        L1["Orchestration"]
+        L2["Evidence Collection"]
+        L3["Deterministic Processing"]
+        L4["LLM Processing"]
+        L5["Data Storage"]
+        L6["Input / Output"]
+    end
+
+    classDef orchestration fill:#263449,stroke:#94a3b8,color:#f1f5f9,stroke-width:1.5px;
+    classDef collection fill:#17365d,stroke:#60a5fa,color:#dbeafe,stroke-width:1.5px;
+    classDef deterministic fill:#163d2a,stroke:#4ade80,color:#dcfce7,stroke-width:1.5px;
+    classDef llm fill:#38265e,stroke:#a78bfa,color:#ede9fe,stroke-width:1.5px;
+    classDef storage fill:#493719,stroke:#fbbf24,color:#fef3c7,stroke-width:1.5px;
+    classDef io fill:#30343b,stroke:#9ca3af,color:#f3f4f6,stroke-width:1.5px;
+
+    class CONTROL,L1 orchestration;
+    class COLLECTION,TOOLS,L2 collection;
+    class FACTS,VALIDATION,SUFFICIENCY,L3 deterministic;
+    class SYNTHESIS,PROVIDER,FAKE,OLLAMA,GEMINI,L4 llm;
+    class DB,L5 storage;
+    class CLI,RESULT,L6 io;
+
+    style SERVICE fill:#64748b,fill-opacity:0.08,stroke:#64748b,stroke-width:2px,stroke-dasharray:5 5
+    style INFRA fill:#64748b,fill-opacity:0.08,stroke:#64748b,stroke-width:2px,stroke-dasharray:5 5
+    style LEGEND fill:none,stroke:#64748b,stroke-dasharray:3 3
+
+
 ```
 
 - `domain` owns marketplace entities, date windows and metric definitions.
