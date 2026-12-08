@@ -21,10 +21,14 @@ The owner authorizes one phase at a time. Phases without a recorded status are p
 **Acceptance:** repeatable seed; no duplicates on safe rerun; foreign keys valid; metric calculations tested including zero denominators and missing data; no real data; evaluation labels inaccessible to runtime tools. Explain data model and metric definitions.
 
 ## Phase 3 — Read tools and agent loop
+**Status:** complete as a functional technical proof of concept with known limitations. In Experiment I, the jacket completed and the cavaquinho correctly returned `insufficient_evidence`. The maintainer approved execution, autonomous collection and deterministic evidence sufficiency. Full semantic accuracy remains unapproved. See the [live results and limitations](docs/phase-3-agent-loop.md#live-results-and-technical-acceptance).
+
 **Deliverables:** typed tool registry, scoped read tools for listing, metrics, comparables, seller, conversations and category; bounded provider-driven loop; evidence identifiers and structured final response. CLI investigate command. Use fake provider first; live run optional.
 **Acceptance:** scripted fake-provider tests show different tool sequences based on evidence; invalid arguments, unknown tools, out-of-scope listing access, malformed output and iteration exhaustion handled; seller, category and comparable-listing aggregates require explicit scope permissions; no fixed all-tools pipeline; no unmediated writes. Demonstrate one healthy and one underperforming listing. Explain model/tool/application responsibilities.
 
 ## Phase 4 — Investigation policy and validated decisions
+**Status:** pending. Proposed direction: present deterministic facts and their sources directly in the interface, and reserve the LLM for evidence-grounded hypotheses and recommendations. Improve factual validation, entity attribution, comparison consistency and evidence references in the generated analysis.
+
 **Deliverables:** objective-specific prompt, evidence validation, configurable benchmark/sample rules, structured observations, hypotheses, recommendations and uncertainties, and review criteria. Treat tool content as untrusted. Use structured proposals for internal actions, not unrestricted write tools.
 **Acceptance:** tests cover multiple plausible causes, insufficient evidence, contradictory data and prompt injection attempts; invalid evidence references and unsupported conclusions are rejected; LLM confidence scores alone cannot authorize actions; no marketplace mutation. Explain why deterministic policy is outside the model.
 
