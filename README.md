@@ -6,20 +6,20 @@ The CLI runs a read-only investigation against a reproducible synthetic SQLite d
 
 ## Architecture
 
-This diagram shows the live Ollama path I validated in the proof of concept. `--collection-rounds 2` enables separate collection and synthesis. The standard investigation loop remains available and is the path used by Fake and Gemini.
+This diagram shows the live Ollama path validated in the proof of concept. `--collection-rounds 2` enables separate collection and synthesis. The standard investigation loop remains available and is the path used by Fake and Gemini.
 
 ```mermaid
 ---
 config:
   flowchart:
-    nodeSpacing: 45
-    rankSpacing: 65
-    padding: 25
-    diagramPadding: 30
-    wrappingWidth: 220
+    nodeSpacing: 30
+    rankSpacing: 40
+    padding: 18
+    diagramPadding: 15
+    wrappingWidth: 200
     htmlLabels: false
 ---
-flowchart LR
+flowchart TD
     CLI["CLI"]
 
     subgraph SERVICE["Investigation Service"]
@@ -34,66 +34,57 @@ flowchart LR
         SUFFICIENCY["Evidence Sufficiency Assessment"]
 
         CONTROL --> COLLECTION
-        COLLECTION -->|Tool requests| TOOLS
-        TOOLS -.->|More reads| COLLECTION
-        TOOLS -->|Evidence| FACTS
+        COLLECTION --> TOOLS
+        TOOLS -.-> COLLECTION
+        TOOLS --> FACTS
         FACTS --> SYNTHESIS
         SYNTHESIS --> VALIDATION
         VALIDATION --> SUFFICIENCY
     end
 
-    subgraph INFRA["Infrastructure"]
-        direction TB
-
-        PROVIDER["Provider Protocol"]
-        FAKE["Fake"]
-        OLLAMA["Ollama"]
-        GEMINI["Gemini"]
-        DB[("Synthetic SQLite")]
-
-        PROVIDER --> FAKE
-        PROVIDER --> OLLAMA
-        PROVIDER --> GEMINI
-    end
-
     CLI --> CONTROL
 
+    PROVIDER["Provider Protocol"]
+    OLLAMA["Ollama"]
+    GEMINI["Gemini"]
+    FAKE["Fake"]
+    DB[("Synthetic SQLite")]
+
     COLLECTION <-->|Tool calling| PROVIDER
-    SYNTHESIS <-->|No tools| PROVIDER
+
+    PROVIDER --> OLLAMA
+    PROVIDER --> GEMINI
+    PROVIDER --> FAKE
+
     TOOLS <-->|Read-only| DB
+    SYNTHESIS <-.->|No tools| PROVIDER
 
     SUFFICIENCY --> RESULT["Analysis, Evidence, Status and Optional Trace"]
-
-    subgraph LEGEND["Legend"]
-        direction TB
-        L1["Orchestration"]
-        L2["Evidence Collection"]
-        L3["Deterministic Processing"]
-        L4["LLM Processing"]
-        L5["Data Storage"]
-        L6["Input / Output"]
-    end
-
-    classDef orchestration fill:#263449,stroke:#94a3b8,color:#f1f5f9,stroke-width:1.5px;
+classDef orchestration fill:#c2410c,stroke:#fb923c,color:#ffffff,stroke-width:1.5px;
     classDef collection fill:#17365d,stroke:#60a5fa,color:#dbeafe,stroke-width:1.5px;
     classDef deterministic fill:#163d2a,stroke:#4ade80,color:#dcfce7,stroke-width:1.5px;
     classDef llm fill:#38265e,stroke:#a78bfa,color:#ede9fe,stroke-width:1.5px;
     classDef storage fill:#493719,stroke:#fbbf24,color:#fef3c7,stroke-width:1.5px;
     classDef io fill:#30343b,stroke:#9ca3af,color:#f3f4f6,stroke-width:1.5px;
 
-    class CONTROL,L1 orchestration;
-    class COLLECTION,TOOLS,L2 collection;
-    class FACTS,VALIDATION,SUFFICIENCY,L3 deterministic;
-    class SYNTHESIS,PROVIDER,FAKE,OLLAMA,GEMINI,L4 llm;
-    class DB,L5 storage;
-    class CLI,RESULT,L6 io;
+    class CONTROL orchestration;
+    class COLLECTION,TOOLS collection;
+    class FACTS,VALIDATION,SUFFICIENCY deterministic;
+    class SYNTHESIS,PROVIDER,OLLAMA,GEMINI,FAKE llm;
+    class DB storage;
+    class CLI,RESULT io;
 
-    style SERVICE fill:#64748b,fill-opacity:0.08,stroke:#64748b,stroke-width:2px,stroke-dasharray:5 5
-    style INFRA fill:#64748b,fill-opacity:0.08,stroke:#64748b,stroke-width:2px,stroke-dasharray:5 5
-    style LEGEND fill:none,stroke:#64748b,stroke-dasharray:3 3
-
-
+    style SERVICE fill:#64748b,fill-opacity:0.06,stroke:#64748b,stroke-width:1.5px,stroke-dasharray:5 5
 ```
+
+**Legend**
+
+🟧 Orchestration  
+🟦 Evidence Collection & Tool Execution  
+🟩 Deterministic Processing  
+🟪 LLM Processing  
+🟨 Data Source  
+⬜ Input / Output
 
 - `domain` owns marketplace entities, date windows and metric definitions.
 - `application` owns the investigation phases, provider contracts, tool validation and sufficiency check. The same budgets apply through collection and synthesis.
