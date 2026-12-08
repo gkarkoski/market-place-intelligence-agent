@@ -10,12 +10,14 @@ from marketplace_agent.infrastructure.persistence.migrations import MIGRATIONS
 
 
 @contextmanager
-def connect(path: Path, *, writable: bool = False) -> Iterator[sqlite3.Connection]:
+def connect(
+    path: Path, *, writable: bool = False, timeout: float = 5.0,
+) -> Iterator[sqlite3.Connection]:
     if writable:
         path.parent.mkdir(parents=True, exist_ok=True)
     mode = "rwc" if writable else "ro"
     with closing(sqlite3.connect(path.resolve().as_uri() + f"?mode={mode}", uri=True,
-                                 isolation_level=None, timeout=5.0)) as connection:
+                                 isolation_level=None, timeout=timeout)) as connection:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         if connection.execute("PRAGMA foreign_keys").fetchone()[0] != 1:

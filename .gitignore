@@ -34,3 +34,5 @@ __pycache__/
 /data/evaluation/ground-truth.json
 /data/evaluation/.ground-truth-*.tmp
 /data/dataset-quality.json
+/data/phase-3-demo-*.json
+/data/diagnostics/

@@ -20,6 +20,7 @@ from marketplace_agent.infrastructure.synthetic.catalog import (
 
 DEFAULT_SEED = 42
 DEFAULT_REFERENCE_DATE = date(2026, 12, 1)
+SYNTHETIC_BASELINE_FINGERPRINT = "4f0ffe6ca2133839cbfd254ad5d653744d916fe47e3c031fe76896672553fe9e"
 GENERATOR_VERSION = 1
 SCENARIO_COUNTS = {
     "healthy": 320, "overpriced": 150, "unanswered": 130, "incomplete": 100,

@@ -1,6 +1,7 @@
 import json
 from collections import deque
 from collections.abc import Callable, Iterator
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from marketplace_agent.application.interfaces.llm import (
     LlmMessage,
     LlmRequest,
     ProviderError,
+    ProviderStage,
     TokenUsage,
     ToolChoice,
     ToolDefinition,
@@ -270,6 +272,132 @@ def test_model_without_generation_support_is_rejected(provider_factory) -> None:
     }))
     with pytest.raises(ProviderError, match="unsupported_capability"):
         provider.verify_model(1.25)
+
+
+@pytest.mark.parametrize(("metadata", "outcome"), [
+    ({"supportedGenerationMethods": ["generateContent"]}, "supported"),
+    ({"supportedGenerationMethods": ["countTokens"]}, "unsupported"),
+    ({"supportedGenerationMethods": []}, "unsupported"),
+    ({"supportedGenerationMethods": None}, "unknown"),
+    ({}, "unknown"),
+])
+def test_model_metadata_diagnoses_generation_capability(provider_factory, metadata, outcome):
+    provider, exchange = provider_factory(httpx2.Response(200, json=metadata))
+    if outcome == "supported":
+        check = provider.verify_model(20)
+    else:
+        with pytest.raises(ProviderError, match="unsupported_capability") as failure:
+            provider.verify_model(20)
+        diagnostics = failure.value.diagnostic(ProviderStage.CONFIGURATION)
+        assert diagnostics.stage == "capability_validation" and diagnostics.http_status is None
+        check = diagnostics.capability
+    assert check.required == "generateContent" and check.outcome == outcome
+    assert [request.method for request in exchange.requests] == ["GET"]
+
+
+@pytest.mark.parametrize(("status", "structured", "normalized", "retryable"), [
+    (400, "INVALID_ARGUMENT", "invalid_request", False),
+    (401, "UNAUTHENTICATED", "authentication", False),
+    (403, "PERMISSION_DENIED", "access_denied", False),
+    (404, "NOT_FOUND", "unsupported_capability", False),
+    (429, "RESOURCE_EXHAUSTED", "rate_limit", True),
+    (500, "INTERNAL", "unavailable", True),
+    (503, "UNAVAILABLE", "unavailable", True),
+    (504, "DEADLINE_EXCEEDED", "timeout", True),
+])
+@pytest.mark.parametrize("metadata", [True, False])
+def test_sdk_failures_expose_http_status_and_stage(provider_factory, status, structured, normalized, retryable, metadata):
+    request_id = "fc6917b5-7b11-4646-a944-0931f9927854"
+    provider, exchange = provider_factory(httpx2.Response(
+        status, json={"error": {"code": 999, "status": structured, "message": "private-provider-message"}},
+        headers={"x-request-id": request_id, "retry-after": "7", "x-private": "sensitive-header"},
+    ))
+    with pytest.raises(ProviderError, match=f"^{normalized}$") as failure:
+        if metadata:
+            provider.verify_model(20)
+        else:
+            provider.generate(_START)
+    diagnostic = failure.value.diagnostic(ProviderStage.CONFIGURATION)
+    assert diagnostic.stage == ("metadata_lookup" if metadata else "initial_generation")
+    assert diagnostic.category == "http_error"
+    assert diagnostic.http_status == status and diagnostic.provider_status == structured
+    assert diagnostic.request_id == request_id and diagnostic.retryable is retryable
+    assert diagnostic.retry_after_seconds == 7
+    assert (diagnostic.capability is not None) == metadata
+    if metadata:
+        assert diagnostic.capability.outcome == "unknown"
+    serialized = json.dumps(asdict(diagnostic))
+    for value in ("private-provider-message", "sensitive-header", "fixture-secret"):
+        assert value not in serialized
+    assert len(exchange.requests) == 1
+
+
+@pytest.mark.parametrize(("error", "category"), [
+    (httpx2.ConnectTimeout("private url"), "connect_timeout"),
+    (httpx2.ReadTimeout("private url"), "read_timeout"),
+    (httpx2.ConnectError("private url"), "transport_error"),
+])
+def test_transport_diagnostics_without_http_response(provider_factory, error, category):
+    provider, exchange = provider_factory(error)
+    with pytest.raises(ProviderError) as failure:
+        provider.generate(_START)
+    evidence = failure.value.diagnostic(ProviderStage.CONFIGURATION)
+    assert evidence.category == category and evidence.stage == "initial_generation"
+    assert evidence.http_status is evidence.provider_status is evidence.request_id is None
+    assert "private url" not in json.dumps(asdict(evidence))
+    assert len(exchange.requests) == 1
+
+
+def test_untrusted_status_and_credential_shaped_request_ids_are_omitted(provider_factory):
+    provider, _ = provider_factory(httpx2.Response(
+        503, json={"error": {"status": "fixture-secret", "message": "raw message"}},
+        headers={"x-goog-request-id": "https://example.invalid/?key=fixture-secret"},
+    ))
+    with pytest.raises(ProviderError) as failure:
+        provider.verify_model(20)
+    evidence = failure.value.diagnostic(ProviderStage.CONFIGURATION)
+    assert evidence.provider_status is evidence.request_id is None
+    assert evidence.http_status == 503
+
+
+@pytest.mark.parametrize(("case", "stage"), [
+    ("metadata-404", "metadata_lookup"),
+    ("unknown-capability", "capability_validation"),
+    ("initial-503", "initial_generation"),
+    ("continuation-503", "continuation"),
+])
+def test_smoke_reports_effective_model_and_failure_stage_with_real_sdk(tmp_path, monkeypatch, capsys, case, stage):
+    monkeypatch.chdir(tmp_path)
+    Path(".env").write_text("LLM_PROVIDER=fake\nLLM_MODEL=gemini-2.5-flash-lite\n", encoding="utf-8")
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("LLM_MODEL", "gemini-3-flash-preview")
+    monkeypatch.setenv("GEMINI_API_KEY", "private-api-key")
+    remote_503 = httpx2.Response(503, json={"error": {"status": "UNAVAILABLE", "message": "private-api-key"}})
+    capability_ok = httpx2.Response(200, json={"supportedGenerationMethods": ["generateContent"]})
+    replies = {
+        "metadata-404": [httpx2.Response(404, json={"error": {"status": "NOT_FOUND"}})],
+        "unknown-capability": [httpx2.Response(200, json={})],
+        "initial-503": [capability_ok, remote_503],
+        "continuation-503": [capability_ok, httpx2.Response(200, json=_turn([{"functionCall": {
+            "name": "read_fixture", "args": {"code": "smoke"},
+        }}])), remote_503],
+    }[case]
+    exchange = Exchange(tuple(replies))
+    monkeypatch.setattr(
+        "marketplace_agent.infrastructure.llm.gemini.GeminiProvider",
+        lambda model, key: GeminiProvider(model, key, transport=httpx2.MockTransport(exchange)),
+    )
+    assert main(["provider-smoke", "--live"]) == 1
+    capture = capsys.readouterr()
+    assert "private-api-key" not in capture.out + capture.err
+    report = json.loads(capture.err.splitlines()[-1])
+    assert report["provider"] == "gemini" and report["model"] == "gemini-3-flash-preview"
+    assert report["provider_source"] == report["model_source"] == "process_environment"
+    assert report["diagnostic"]["stage"] == stage
+    assert report["diagnostic"]["capability"]["outcome"] == ("supported" if stage.endswith("generation")
+                                                             or stage == "continuation" else "unknown")
+    assert all("gemini-3-flash-preview" in request.url.path for request in exchange.requests)
+    assert len(exchange.requests) == len(replies)
 
 
 def test_explicit_smoke_command_uses_three_requests_on_mock_transport(

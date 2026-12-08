@@ -1,0 +1,203 @@
+"""Request, result, budget and trace contracts for a single investigation."""
+
+from dataclasses import dataclass, field
+from datetime import date
+from enum import StrEnum
+from re import fullmatch
+
+from marketplace_agent.application.interfaces.llm import JsonObject, ProviderDiagnostic, TokenUsage
+from marketplace_agent.domain.marketplace import Listing
+from marketplace_agent.domain.metrics import DEFAULT_MIN_COMPARABLES, DEFAULT_RESPONSE_HOURS, MetricsWindow
+
+MAX_INVESTIGATION_OUTPUT_TOKENS = 32768
+MAX_INVESTIGATION_SECONDS = 3600
+INTEGER_BUDGET_LIMITS = {
+    "llm_calls": (1, 100), "tool_calls": (0, 1000), "max_output_tokens": (1, MAX_INVESTIGATION_OUTPUT_TOKENS),
+    "result_bytes": (256, 262144), "context_bytes": (256, 1048576),
+}
+TIME_BUDGET_FIELDS = ("deadline_seconds", "timeout_seconds")
+
+
+class InvalidInvestigationBudget(ValueError):
+    """A configuration failure with a public parameter name and numeric bounds."""
+
+
+class StopReason(StrEnum):
+    COMPLETED = "completed"
+    INVALID_REQUEST = "invalid_request"
+    LISTING_UNAVAILABLE = "listing_unavailable"
+    READ_FAILED = "read_failed"
+    DEADLINE = "deadline"
+    LLM_BUDGET = "llm_budget"
+    TOOL_BUDGET = "tool_budget"
+    CONTEXT_BUDGET = "context_budget"
+    NO_PROGRESS = "no_progress"
+    PROVIDER_ERROR = "provider_error"
+    PROVIDER_LIMIT = "provider_limit"
+    PROVIDER_BLOCKED = "provider_blocked"
+    INVALID_PROTOCOL = "invalid_protocol"
+    INVALID_FINAL = "invalid_final"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+
+
+@dataclass(frozen=True, slots=True)
+class InvestigationBudget:
+    llm_calls: int = 8
+    tool_calls: int = 12
+    deadline_seconds: float = 120.0
+    timeout_seconds: float = 20.0
+    max_output_tokens: int = 1024
+    result_bytes: int = 4096
+    context_bytes: int = 32768
+
+    def __post_init__(self) -> None:
+        for name, (minimum, maximum) in INTEGER_BUDGET_LIMITS.items():
+            value = getattr(self, name)
+            if type(value) is not int:
+                raise InvalidInvestigationBudget(f"{name} must be an integer in [{minimum}, {maximum}].")
+            if not minimum <= value <= maximum:
+                raise InvalidInvestigationBudget(f"{name}={value} is outside [{minimum}, {maximum}].")
+        for name in TIME_BUDGET_FIELDS:
+            value = getattr(self, name)
+            if type(value) not in (int, float):
+                raise InvalidInvestigationBudget(f"{name} must be numeric in (0, {MAX_INVESTIGATION_SECONDS}].")
+            if not 0 < value <= MAX_INVESTIGATION_SECONDS:
+                raise InvalidInvestigationBudget(f"{name}={value} is outside (0, {MAX_INVESTIGATION_SECONDS}].")
+
+
+@dataclass(frozen=True, slots=True)
+class InvestigationRequest:
+    listing_id: str
+    window: MetricsWindow | None = None
+    response_hours: int = DEFAULT_RESPONSE_HOURS
+    minimum_sample: int = DEFAULT_MIN_COMPARABLES
+    objective: str = "Investigate possible conversion bottlenecks for this listing."
+    budget: InvestigationBudget = field(default_factory=InvestigationBudget)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.listing_id, str) or not fullmatch(r"[A-Za-z0-9_-]{1,80}", self.listing_id):
+            raise ValueError("Invalid listing ID.")
+        if not isinstance(self.objective, str) or not self.objective.strip() or len(self.objective) > 512:
+            raise ValueError("Invalid investigation objective.")
+        self.objective.encode("utf-8")
+        if type(self.response_hours) is not int or not 1 <= self.response_hours <= 1344:
+            raise ValueError("Invalid response SLA.")
+        if type(self.minimum_sample) is not int or not 1 <= self.minimum_sample <= 1000:
+            raise ValueError("Invalid comparable sample minimum.")
+        if self.window is not None:
+            duration = self.window.end - self.window.start
+            if self.window.start.toordinal() <= duration.days:
+                raise ValueError("The prior window would precede the earliest supported date.")
+
+
+@dataclass(frozen=True, slots=True)
+class InvestigationScope:
+    listing: Listing = field(repr=False)
+    window: MetricsWindow
+    history_start: date
+    response_hours: int
+    minimum_sample: int
+
+
+@dataclass(frozen=True, slots=True)
+class PreliminaryAnalysis:
+    summary: str
+    evidence_call_ids: tuple[str, ...]
+    uncertainties: tuple[str, ...]
+
+
+ANALYSIS_SUMMARY_MAX_LENGTH = 1500
+ANALYSIS_UNCERTAINTY_MAX_LENGTH = 300
+ANALYSIS_UNCERTAINTIES_MAX_COUNT = 8
+PRELIMINARY_ANALYSIS_SCHEMA: JsonObject = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["summary", "evidence_call_ids", "uncertainties"],
+    "properties": {
+        "summary": {"type": "string", "minLength": 1, "maxLength": ANALYSIS_SUMMARY_MAX_LENGTH},
+        "evidence_call_ids": {"type": "array", "items": {"type": "string"}},
+        "uncertainties": {
+            "type": "array", "maxItems": ANALYSIS_UNCERTAINTIES_MAX_COUNT,
+            "items": {"type": "string", "minLength": 1, "maxLength": ANALYSIS_UNCERTAINTY_MAX_LENGTH},
+        },
+    },
+}
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceRef:
+    call_id: str
+    tool: str
+    original_call_id: str
+    excerpt: JsonObject | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ArgumentTypeMismatch:
+    field: str
+    expected_type: str
+    received_type: str
+
+
+@dataclass(frozen=True, slots=True)
+class ArgumentValidation:
+    category: str
+    arguments_type: str
+    property_count: int | None
+    unexpected_property_count: int = 0
+    missing_required_fields: tuple[str, ...] = ()
+    incompatible_types: tuple[ArgumentTypeMismatch, ...] = ()
+    limit_violations: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TraceEvent:
+    stage: str
+    outcome: str
+    elapsed_ms: float
+    duration_ms: float | None = None
+    tool: str | None = None
+    call_id: str | None = None
+    original_call_id: str | None = None
+    code: str | None = None
+    count: int | None = None
+    usage: TokenUsage | None = None
+    argument_validation: ArgumentValidation | None = None
+    provider_diagnostic: ProviderDiagnostic | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RunCounters:
+    llm_calls: int
+    tools_requested: int
+    tools_admitted: int
+    tools_executed: int
+    tools_rejected: int
+    tools_reused: int
+    context_bytes_sent: int
+
+
+@dataclass(frozen=True, slots=True)
+class UsageMeasure:
+    status: str
+    reported_sum: int | None
+    reported_turns: int
+
+
+@dataclass(frozen=True, slots=True)
+class InvestigationResult:
+    run_id: str
+    listing_id: str
+    provider: str
+    model: str | None
+    stop_reason: StopReason
+    elapsed_ms: float
+    analysis: PreliminaryAnalysis | None
+    evidence_status: str
+    evidence: tuple[EvidenceRef, ...]
+    counters: RunCounters
+    usage: dict[str, UsageMeasure]
+    trace: tuple[TraceEvent, ...]
+    error_code: str | None = None
+    retryable: bool | None = None
+    retry_after_seconds: float | None = None
