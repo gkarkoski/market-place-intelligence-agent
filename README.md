@@ -1,27 +1,40 @@
 # Marketplace Intelligence Agent
 
-Marketplace teams need to explain why some listings attract views and conversations while others convert poorly. A low contact rate can coincide with incomplete listing details, atypical asking prices, slow replies or limited data coverage. This project investigates those signals in a fictional Brazilian marketplace and returns a preliminary analysis with evidence references and explicit uncertainties.
+I built this project to explore how an agent can investigate conversion bottlenecks in a marketplace. A low contact rate can coincide with incomplete listing details, atypical asking prices, slow replies or limited data coverage. I use a fictional Brazilian marketplace to test how the agent gathers evidence, proposes explanations and communicates uncertainty.
 
-The current implementation is a Python CLI with a read-only investigation loop, a deterministic synthetic SQLite dataset and three interchangeable LLM adapters. The model chooses which permitted reads to request. The application resolves scope, validates every call and controls what executes.
+The CLI runs a read-only investigation against a reproducible synthetic SQLite dataset. I use a shared provider contract for Fake, Ollama and Gemini. The model chooses which permitted reads to request. The application fixes the scope, checks the budgets and validates each tool call before execution.
 
 ## Architecture
 
+This diagram shows the live Ollama path I validated in the proof of concept. `--collection-rounds 2` enables separate collection and synthesis. The standard investigation loop remains available and is the path used by Fake and Gemini.
+
 ```mermaid
-flowchart LR
-    CLI[CLI] --> Agent[Investigation service]
-    Agent --> LLM[Provider protocol]
-    LLM --> Fake[Fake]
-    LLM --> Ollama[Ollama]
-    LLM --> Gemini[Gemini]
-    Agent --> Tools[Validate and execute scoped reads]
-    Tools --> SQLite[(Synthetic SQLite)]
-    Agent --> Result[Analysis, evidence and optional trace]
+flowchart TD
+    CLI[CLI] --> CONTROL
+
+    subgraph SERVICE[Investigation service]
+        direction TB
+        CONTROL[Resolve scope and enforce budgets] --> COLLECTION[Autonomous evidence collection]
+        COLLECTION -->|Requested tools| TOOLS[Validate calls and execute scoped reads]
+        TOOLS -.->|Another round if needed| COLLECTION
+        TOOLS -->|Collection ends| FACTS[Prepare deterministic facts]
+        COLLECTION -->|No tools requested| FACTS
+        FACTS --> SYNTHESIS[Dedicated LLM synthesis]
+        SYNTHESIS --> VALIDATION[Validate JSON and evidence references]
+        VALIDATION --> SUFFICIENCY[Check minimum cited evidence]
+    end
+
+    TOOLS <-->|Read-only queries and results| SQLITE[(Synthetic SQLite)]
+    COLLECTION <-->|Tool calls and results| PROVIDER[Provider protocol]
+    SYNTHESIS <-->|Structured response without tools| PROVIDER
+    PROVIDER <--> OLLAMA[Local Ollama]
+    SUFFICIENCY --> RESULT[Analysis, evidence, status and optional trace]
 ```
 
 - `domain` owns marketplace entities, date windows and metric definitions.
-- `application` owns the agent loop, provider contracts, tool registry and validation. The loop can ask the provider for more reads or finish with a structured result.
-- `infrastructure` owns the SQLite reads and provider-specific transport, response normalization and conversation replay. A fresh provider instance holds each investigation's temporary state.
-- The six read tools cover listing attributes, listing metrics, comparable asking prices, seller metrics, conversation excerpts and category aggregates. The final result carries a summary, evidence IDs and uncertainties.
+- `application` owns the investigation phases, provider contracts, tool validation and sufficiency check. The same budgets apply through collection and synthesis.
+- `infrastructure` handles SQLite reads, provider transport and conversation replay. Dedicated synthesis starts a fresh conversation with the same Ollama model and receives the scope and prepared facts.
+- The six read tools cover listing attributes, listing metrics, comparable asking prices, seller metrics, conversation excerpts and category aggregates. The provisional analysis contains a summary, evidence IDs and uncertainties.
 
 See the [architecture](ARCHITECTURE.md), [metric definitions](docs/phase-2-data-model.md#metric-definitions) and [agent implementation](docs/phase-3-agent-loop.md).
 
@@ -72,10 +85,10 @@ Run a local Ollama `0.40.21` daemon with cloud features disabled (`OLLAMA_NO_CLO
 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 -m marketplace_agent.main provider-smoke --live --provider ollama --model qwen2.5:7b
-.\.venv\Scripts\python.exe -X utf8 -m marketplace_agent.main investigate --listing-id 038d4d5ec7475cf6979005a6438108d3 --live --provider ollama --model qwen2.5:7b --trace
+.\.venv\Scripts\python.exe -X utf8 -m marketplace_agent.main investigate --listing-id 038d4d5ec7475cf6979005a6438108d3 --live --provider ollama --model qwen2.5:7b --collection-rounds 2 --trace
 ```
 
-The endpoint defaults to loopback. Set `OLLAMA_BASE_URL` locally or use `--ollama-url` to select another loopback URL. The maintainer verified the two-turn smoke and the synthetic prefill-overflow probe at 4,096 and 8,192 tokens. [Experiment I](docs/phase-3-agent-loop.md#experiment-i--scoped-facts-and-evidence-sufficiency) uses `--collection-rounds 2` to bound collection and synthesize entity-scoped facts in a separate conversation without tools.
+The endpoint defaults to loopback. Set `OLLAMA_BASE_URL` locally or use `--ollama-url` to select another loopback URL. I verified the two-turn smoke test at 4,096 tokens and ran the synthetic context-overflow probe at both 4,096 and 8,192 tokens. I recorded the full investigation configuration and live results in [Experiment I](docs/phase-3-agent-loop.md#experiment-i--scoped-facts-and-evidence-sufficiency).
 
 ### Optional Gemini
 
@@ -93,7 +106,7 @@ Copy `.env.example` to `.env`. For the smoke test, set `LLM_PROVIDER=gemini`, an
 
 #### Phase 1 smoke test evidence
 
-The maintainer ran the smoke command above with `gemini-3.1-flash-lite` and observed `Provider smoke passed (gemini).` The investigation command selects Gemini through `--live --provider gemini --model gemini-3.1-flash-lite`. Prior live investigation attempts encountered tool-argument and availability errors. See the [Gemini diagnostic results](docs/phase-3-agent-loop.md#live-gemini-argument-investigation).
+I ran the smoke test with `gemini-3.1-flash-lite` and got `Provider smoke passed (gemini).` To use the same model for an investigation, pass `--live --provider gemini --model gemini-3.1-flash-lite`. In earlier live investigations, I ran into tool argument and availability errors. See the [Gemini diagnostic results](docs/phase-3-agent-loop.md#live-gemini-argument-investigation).
 
 ## Security and operational limits
 
@@ -114,6 +127,6 @@ The default suite uses deterministic fixtures, mock transports and temporary SQL
 
 ## Known limitations and roadmap
 
-The data is synthetic. In Experiment I, the jacket investigation completed and the cavaquinho correctly returned insufficient evidence. The maintainer approved the technical proof of concept. Generated text can still contain contradictory comparisons, attribute response metrics to the wrong entity, or omit relevant facts and references. Factual accuracy remains under review. Cooperative cancellation can overrun the deadline during blocking operations.
+In Experiment I, I completed a live investigation of the jacket listing and verified that the cavaquinho investigation correctly returned `insufficient_evidence`. Those results were enough for me to close Phase 3 as a functional technical proof of concept. I still found contradictory comparisons, response metrics attributed to the wrong entity, and missing facts or references. Blocking operations can also run past the cooperative deadline.
 
-The current CLI reads and reports. Phase 3 is complete as a functional technical proof of concept. Phase 4 proposes showing deterministic facts directly in the interface and using the LLM for hypotheses and recommendations. Durable investigations, review workflows, scheduling, unattended operation and API packaging remain on the [roadmap](ROADMAP.md).
+For Phase 4, I plan to show deterministic facts and their sources directly in the interface and use the LLM to propose hypotheses and recommendations. Durable investigations, review workflows, scheduling, unattended operation and API packaging remain on the [roadmap](ROADMAP.md).
