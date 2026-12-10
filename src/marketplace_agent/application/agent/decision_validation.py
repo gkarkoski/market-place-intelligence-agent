@@ -1,6 +1,7 @@
 """Check explicit factual premises against the run's deterministic facts."""
 
 from collections.abc import Iterator
+from math import isclose
 
 from marketplace_agent.application.agent.contracts import (
     DecisionReview, DecisionStatus, DecisionValidation, EvidenceProposal, FactCheck, FactCheckResult,
@@ -13,6 +14,19 @@ _FactIndex = dict[str, tuple[_Scalar | None, tuple[str, ...]]]
 _SCOPED_TOOLS = {"get_listing_metrics": "listing", "get_seller_metrics": "seller",
                  "get_market_comparison": "comparable_price_sample"}
 _COMPARISON_FIELDS = ("listing_contact_rate_vs_reference", "listing_on_time_reply_rate_vs_reference")
+_CONTINUOUS_FIELDS = {"contact_rate", "on_time_reply_rate", "sla_breach_rate",
+                      "views_per_covered_listing_day", "price_deviation"}
+
+
+def _rounding_match(field: str, observed: _Scalar | None, expected: _Scalar) -> bool:
+    if (field.rsplit(".", 1)[-1] not in _CONTINUOUS_FIELDS
+            or type(observed) not in (int, float) or type(expected) not in (int, float)):
+        return False
+    try:
+        # Accept serialization noise in computed ratios, including values close to zero.
+        return isclose(observed, expected, rel_tol=1e-12, abs_tol=1e-15)
+    except OverflowError:
+        return False  # An arbitrarily large integer from the model cannot match a float metric.
 
 
 def _rows(facts: JsonObject, key: str) -> Iterator[JsonObject]:
@@ -69,6 +83,8 @@ def _check_fact(check: FactCheck, cited: set[str], facts: _FactIndex) -> FactChe
         return FactCheckResult(check.field, DecisionStatus.INCONCLUSIVE, "value_unavailable", origins, value)
     if value == check.expected and isinstance(value, bool) == isinstance(check.expected, bool):
         return FactCheckResult(check.field, DecisionStatus.SUPPORTED, "matched", origins, value)
+    if _rounding_match(check.field, value, check.expected):
+        return FactCheckResult(check.field, DecisionStatus.SUPPORTED, "matched_with_tolerance", origins, value)
     return FactCheckResult(check.field, DecisionStatus.NOT_SUPPORTED, "contradicts_fact", origins, value)
 
 
