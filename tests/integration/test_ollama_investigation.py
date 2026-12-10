@@ -324,6 +324,63 @@ def test_synthesis_rejects_invalid_or_limited_output_and_keeps_prior_evidence(da
     status, result, _ = _synthesis_run(database, exchange, monkeypatch, capsys)
     assert status == 1 and result["stop_reason"] == reason and result["analysis"] is None
     assert result["counters"]["tools_executed"] == 1 and [ref["call_id"] for ref in result["evidence"]] == ["call-1"]
+    assert result["facts"]["evidence"][0]["payload"]["views"]["observed"] == 123
+
+
+@pytest.mark.parametrize("listing_has_coverage", [True, False], ids=["jacket-regression", "cavaquinho-regression"])
+def test_cli_facts_come_from_scoped_reads_even_when_model_text_distorts_them(
+    database, monkeypatch, capsys, listing_has_coverage,
+):
+    day = int(datetime(2026, 11, 30, tzinfo=UTC).timestamp())
+    with connect(database, writable=True) as connection:
+        connection.execute(
+            """INSERT INTO listings SELECT 'peer', seller_id, category_id, product_family_id, 'RJ', condition,
+               title, description, price_cents, photo_count, published_at FROM listings WHERE id='subject'""",
+        )
+        connection.execute("INSERT INTO listing_metric_days VALUES ('peer', '2026-11-30', 300, NULL)")
+        if listing_has_coverage:
+            connection.execute("UPDATE listings SET published_at = ? WHERE id = 'subject'", (day - 86400,))
+            connection.execute("INSERT INTO listing_metric_days VALUES ('subject', '2026-11-29', 77, NULL)")
+            connection.execute("UPDATE listing_metric_days SET observed_sales = 0 WHERE listing_id = 'subject' AND day_utc = '2026-11-30'")
+        else:
+            connection.execute("DELETE FROM listing_metric_days WHERE listing_id = 'subject'")
+        for listing_id in ("subject", "peer"):
+            connection.execute("INSERT INTO conversations VALUES (?, ?, ?, ?)",
+                               (listing_id, listing_id, "buyer", day + 3600))
+        connection.execute("INSERT INTO messages VALUES ('reply', 'subject', 'seller', ?, 'Private reply fixture')",
+                           (day + 3 * 3600,))
+
+    calls = [tool(name) for name in ("get_listing_metrics", "get_seller_metrics", "get_category_metrics",
+                                     "get_market_comparison", "get_listing", "get_conversations")]
+    misleading = "The seller rate is higher, the listing has a 91% contact rate, the SLA was met, and there were no sales."
+    reply = completion(dumps({"summary": misleading, "evidence_call_ids": ["call-1", "call-2"], "uncertainties": []}))
+    status, result, _ = _synthesis_run(database, Exchange(completion(calls=calls), reply), monkeypatch, capsys,
+                                      "--response-hours", "1")
+
+    facts = result["facts"]
+    records = {entry["call_id"]: entry["payload"] for entry in facts["evidence"]}
+    listing, seller, cohorts = (records[call_id] for call_id in ("call-1", "call-2", "call-3"))
+    assert result["analysis"]["summary"] == misleading and misleading not in dumps(facts)
+    assert set(records) == {item["call_id"] for item in result["evidence"]}
+    assert facts["window"] == {"start": "2026-11-03", "end": "2026-12-01", "as_of": "2026-12-01T00:00:00+00:00"}
+    assert listing["sla"]["status"] == "breaches_observed" and listing["sla"]["late"] == 1
+    assert cohorts["category"]["contact_rate"] == 1 / 300 and cohorts["segment"]["contact_rate"] is None
+    assert records["call-4"]["availability"] == "insufficient_sample"
+    assert records["call-4"]["median_price_cents"] is None
+    assert "Fixture description" not in dumps(facts) and "Private reply fixture" not in dumps(facts)
+    assert records["call-6"]["conversation_ids"] == ["subject"]
+    seller_comparison = next(row for row in facts["comparisons"] if row["reference_entity"] == "seller")
+    assert seller_comparison["evidence_call_ids"] == ["call-1", "call-2"]
+    if listing_has_coverage:
+        assert status == 0 and result["stop_reason"] == "completed"
+        assert listing["contact_rate"] == 1 / 200 and seller["contact_rate"] == 2 / 500
+        assert seller_comparison["listing_contact_rate_vs_reference"] == "higher"
+        assert listing["sales"] == {"observed": 0, "covered_days": 1, "expected_days": 2, "coverage": "partial"}
+    else:
+        assert status == 1 and result["stop_reason"] == "insufficient_evidence"
+        assert listing["contact_rate"] is listing["sales"]["observed"] is None and seller["contact_rate"] == 1 / 300
+        assert listing["contact_rate_undefined_reason"] == listing["sales"]["coverage"] == "no_coverage"
+        assert seller_comparison["listing_contact_rate_vs_reference"] == "unavailable"
 
 
 def test_synthesis_charges_its_prompt_against_the_global_context_budget(database, monkeypatch, capsys):

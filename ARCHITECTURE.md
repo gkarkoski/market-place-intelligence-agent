@@ -102,6 +102,8 @@ The investigation instruction and tool descriptions tell the model that the appl
 
 The Ollama PoC can separate autonomous collection and synthesis. The application switches after the first batch with new usable evidence or at a bounded collection stop, then builds a fresh no-tools request from the authorized scope and successful reads. The stages share one investigation budget and reuse the same model, adapter and result validator. In this path insufficient evidence is a separate terminal outcome.
 
+Phase 4.1 adds `facts` to the investigation result. The application projects the sanitized successful reads through the existing deterministic fact preparation and includes the authorized window and original call IDs. `facts` carries the canonical metrics, comparisons, coverage and availability states in both investigation modes. The existing `analysis` contract carries the model's interpretation. Dedicated synthesis focuses its summary on hypotheses and recommended next checks.
+
 Ollama is an explicitly selected local REST adapter for Phase 3. Its defaults are a configurable 8,192-token context and temperature 0. The application permits an explicit output budget up to 32,768 tokens, with provider-specific configuration checks at the CLI boundary. The CLI composes Ollama with the same investigation service, tool executor and final-output contract. The adapter owns the local HTTP exchange, model capability checks, ordered message replay and native call identifiers. The application retains authorization and evidence validation. Ollama tool selection and context guarantees are recorded in the [local adapter contract](docs/phase-3-agent-loop.md#local-ollama-adapter).
 
 ## 6. Tool contracts and permission boundary

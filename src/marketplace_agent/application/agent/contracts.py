@@ -201,3 +201,4 @@ class InvestigationResult:
     error_code: str | None = None
     retryable: bool | None = None
     retry_after_seconds: float | None = None
+    facts: JsonObject = field(default_factory=dict)

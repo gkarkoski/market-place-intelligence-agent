@@ -59,7 +59,8 @@ flowchart TD
     TOOLS <-->|Read-only| DB
     SYNTHESIS <-.->|No tools| PROVIDER
 
-    SUFFICIENCY --> RESULT["Analysis, Evidence, Status and Optional Trace"]
+    FACTS -->|Structured facts| RESULT["Facts, Analysis, Evidence, Status and Optional Trace"]
+    SUFFICIENCY --> RESULT
 classDef orchestration fill:#c2410c,stroke:#fb923c,color:#ffffff,stroke-width:1.5px;
     classDef collection fill:#17365d,stroke:#60a5fa,color:#dbeafe,stroke-width:1.5px;
     classDef deterministic fill:#163d2a,stroke:#4ade80,color:#dcfce7,stroke-width:1.5px;
@@ -124,7 +125,9 @@ The seed generates 1,000 listings, 250 sellers, eight categories and 56 days of 
 .\.venv\Scripts\python.exe -X utf8 -m marketplace_agent.main investigate --listing-id 038d4d5ec7475cf6979005a6438108d3 --fake-scenario price --trace
 ```
 
-These examples use scripted model turns and actual SQLite reads. Inspect `stop_reason`, `analysis`, `evidence`, `counters` and `trace`. An exit code of `0` means the provisional response passed structure and citation checks. Operational stops exit with `1`, and invalid input or scope exits with `2`. The application records unreported token usage as unknown.
+These examples use scripted model turns and actual SQLite reads. Read `facts` for the analysis window, collected metrics by entity, comparison directions and data limitations. The facts come from successful tool results and retain their original call IDs. A missing value is `null`, while an observed zero applies to the covered days. The application preserves these facts even if synthesis fails or the run reports insufficient evidence.
+
+The existing `analysis` field carries the model's interpretation. In dedicated synthesis, I ask the model for hypotheses, recommended next checks and uncertainties. Use `facts` and `evidence` to inspect the original reads. An exit code of `0` means the response passed the checks for that run. Operational stops exit with `1`, and invalid input or scope exits with `2`. The optional `trace` shows execution details, and unreported token usage remains unknown.
 
 ## Providers
 
@@ -184,4 +187,4 @@ The default suite uses deterministic fixtures, mock transports and temporary SQL
 
 In Experiment I, I completed a live investigation of the jacket listing and verified that the cavaquinho investigation correctly returned `insufficient_evidence`. Those results were enough for me to close Phase 3 as a functional technical proof of concept. I still found contradictory comparisons, response metrics attributed to the wrong entity, and missing facts or references. Blocking operations can also run past the cooperative deadline.
 
-For Phase 4, I plan to show deterministic facts and their sources directly in the interface and use the LLM to propose hypotheses and recommendations. Durable investigations, review workflows, scheduling, unattended operation and API packaging remain on the [roadmap](ROADMAP.md).
+In Phase 4.1, I exposed the deterministic facts and their sources directly in the CLI output. The model's hypotheses and recommendations still need factual review. Durable investigations, review workflows, scheduling, unattended operation and API packaging remain on the [roadmap](ROADMAP.md).
