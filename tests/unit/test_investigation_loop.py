@@ -134,8 +134,8 @@ def test_collection_reserves_time_and_synthesis_shares_the_investigation_deadlin
             now[0] = self.finish_at
             return super().generate(request)
 
-    collection = ClockProvider(batch(tool("call-1")), 12)
-    synthesis = ClockProvider(final("call-1"), 31)
+    collection = ClockProvider(batch(tool("call-1"), tool("call-2", "get_market_comparison")), 12)
+    synthesis = ClockProvider(final("call-1", "call-2"), 31)
     providers = iter((collection, synthesis))
     service = InvestigationService(Reader(), lambda: next(providers), provider="fake", clock=lambda: now[0],
                                    collection_rounds=2)
@@ -153,6 +153,8 @@ def test_final_without_tools_and_provider_cleanup():
     assert result.stop_reason is StopReason.COMPLETED and result.evidence_status == "insufficient"
     assert reader.log == ["receipt", ("listing", "subject")]
     assert result.counters.tools_executed == 0
+    assert "Avoid repeating successful calls" in fake.requests[0].system_instruction
+    assert result.interpretation is None
     assert fake.closed
 
 

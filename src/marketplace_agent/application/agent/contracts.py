@@ -109,18 +109,50 @@ class PreliminaryAnalysis:
 ANALYSIS_SUMMARY_MAX_LENGTH = 1500
 ANALYSIS_UNCERTAINTY_MAX_LENGTH = 300
 ANALYSIS_UNCERTAINTIES_MAX_COUNT = 8
+_ANALYSIS_PROPERTIES: JsonObject = {
+    "summary": {"type": "string", "minLength": 1, "maxLength": ANALYSIS_SUMMARY_MAX_LENGTH},
+    "evidence_call_ids": {"type": "array", "items": {"type": "string"}},
+    "uncertainties": {
+        "type": "array", "maxItems": ANALYSIS_UNCERTAINTIES_MAX_COUNT,
+        "items": {"type": "string", "minLength": 1, "maxLength": ANALYSIS_UNCERTAINTY_MAX_LENGTH},
+    },
+}
 PRELIMINARY_ANALYSIS_SCHEMA: JsonObject = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["summary", "evidence_call_ids", "uncertainties"],
-    "properties": {
-        "summary": {"type": "string", "minLength": 1, "maxLength": ANALYSIS_SUMMARY_MAX_LENGTH},
-        "evidence_call_ids": {"type": "array", "items": {"type": "string"}},
-        "uncertainties": {
-            "type": "array", "maxItems": ANALYSIS_UNCERTAINTIES_MAX_COUNT,
-            "items": {"type": "string", "minLength": 1, "maxLength": ANALYSIS_UNCERTAINTY_MAX_LENGTH},
+    "required": list(_ANALYSIS_PROPERTIES),
+    "properties": _ANALYSIS_PROPERTIES,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceProposal:
+    statement: str
+    evidence_call_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class InvestigationInterpretation:
+    hypotheses: tuple[EvidenceProposal, ...]
+    recommendations: tuple[EvidenceProposal, ...]
+
+
+PROPOSAL_MAX_COUNT = 3
+PROPOSAL_MAX_LENGTH = 300
+_PROPOSALS_SCHEMA: JsonObject = {
+    "type": "array", "maxItems": PROPOSAL_MAX_COUNT,
+    "items": {
+        "type": "object", "additionalProperties": False, "required": ["statement", "evidence_call_ids"],
+        "properties": {
+            "statement": {"type": "string", "minLength": 1, "maxLength": PROPOSAL_MAX_LENGTH},
+            "evidence_call_ids": {"type": "array", "minItems": 1, "items": {"type": "string"}},
         },
     },
+}
+DEDICATED_SYNTHESIS_SCHEMA: JsonObject = {
+    **PRELIMINARY_ANALYSIS_SCHEMA,
+    "required": [*_ANALYSIS_PROPERTIES, "hypotheses", "recommendations"],
+    "properties": {**_ANALYSIS_PROPERTIES, "hypotheses": _PROPOSALS_SCHEMA, "recommendations": _PROPOSALS_SCHEMA},
 }
 
 
@@ -202,3 +234,4 @@ class InvestigationResult:
     retryable: bool | None = None
     retry_after_seconds: float | None = None
     facts: JsonObject = field(default_factory=dict)
+    interpretation: InvestigationInterpretation | None = None

@@ -6,7 +6,7 @@ The CLI runs a read-only investigation against a reproducible synthetic SQLite d
 
 ## Architecture
 
-This diagram shows the live Ollama path validated in the proof of concept. `--collection-rounds 2` enables separate collection and synthesis. The standard investigation loop remains available and is the path used by Fake and Gemini.
+This diagram shows the Ollama path with separate collection and synthesis, enabled by `--collection-rounds 2`. Fake and Gemini use the standard investigation loop.
 
 ```mermaid
 ---
@@ -30,14 +30,14 @@ flowchart TD
         TOOLS["Validate and Execute Scoped Reads"]
         FACTS["Deterministic Fact Preparation"]
         SYNTHESIS["Dedicated LLM Synthesis"]
-        VALIDATION["Output and Evidence Validation"]
-        SUFFICIENCY["Evidence Sufficiency Assessment"]
+        VALIDATION["Output Shape and Citation Checks"]
+        SUFFICIENCY["Cited Evidence Sufficiency"]
 
         CONTROL --> COLLECTION
         COLLECTION --> TOOLS
-        TOOLS -.-> COLLECTION
         TOOLS --> FACTS
-        FACTS --> SYNTHESIS
+        FACTS -. Relevant gap and budget available .-> COLLECTION
+        FACTS -->|Sufficient basis or collection stops| SYNTHESIS
         SYNTHESIS --> VALIDATION
         VALIDATION --> SUFFICIENCY
     end
@@ -127,7 +127,7 @@ The seed generates 1,000 listings, 250 sellers, eight categories and 56 days of 
 
 These examples use scripted model turns and actual SQLite reads. Read `facts` for the analysis window, collected metrics by entity, comparison directions and data limitations. The facts come from successful tool results and retain their original call IDs. A missing value is `null`, while an observed zero applies to the covered days. The application preserves these facts even if synthesis fails or the run reports insufficient evidence.
 
-The existing `analysis` field carries the model's interpretation. In dedicated synthesis, I ask the model for hypotheses, recommended next checks and uncertainties. Use `facts` and `evidence` to inspect the original reads. An exit code of `0` means the response passed the checks for that run. Operational stops exit with `1`, and invalid input or scope exits with `2`. The optional `trace` shows execution details, and unreported token usage remains unknown.
+`analysis` carries the model's summary, citations and uncertainties. In dedicated synthesis, `interpretation` lists the model's hypotheses and recommended next checks with evidence IDs for each item. Use `facts` and `evidence` to inspect the original reads. An exit code of `0` means the response passed the checks for that run. Operational stops exit with `1`, and invalid input or scope exits with `2`. The optional `trace` shows execution details, and unreported token usage remains unknown.
 
 ## Providers
 
@@ -187,4 +187,4 @@ The default suite uses deterministic fixtures, mock transports and temporary SQL
 
 In Experiment I, I completed a live investigation of the jacket listing and verified that the cavaquinho investigation correctly returned `insufficient_evidence`. Those results were enough for me to close Phase 3 as a functional technical proof of concept. I still found contradictory comparisons, response metrics attributed to the wrong entity, and missing facts or references. Blocking operations can also run past the cooperative deadline.
 
-In Phase 4.1, I exposed the deterministic facts and their sources directly in the CLI output. The model's hypotheses and recommendations still need factual review. Durable investigations, review workflows, scheduling, unattended operation and API packaging remain on the [roadmap](ROADMAP.md).
+In Phase 4.1, I exposed the deterministic facts and their sources directly in the CLI output. In Phase 4.2, I added gap guidance to dedicated collection and per-item citations to dedicated synthesis. The model's hypotheses and recommendations still need factual review. Durable investigations, review workflows, scheduling, unattended operation and API packaging remain on the [roadmap](ROADMAP.md).

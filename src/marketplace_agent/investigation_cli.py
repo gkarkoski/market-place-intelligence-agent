@@ -11,7 +11,7 @@ from pathlib import Path
 from time import perf_counter
 
 from marketplace_agent.application.agent.contracts import (
-    INTEGER_BUDGET_LIMITS, MAX_INVESTIGATION_SECONDS, PRELIMINARY_ANALYSIS_SCHEMA, TIME_BUDGET_FIELDS,
+    DEDICATED_SYNTHESIS_SCHEMA, INTEGER_BUDGET_LIMITS, MAX_INVESTIGATION_SECONDS, PRELIMINARY_ANALYSIS_SCHEMA, TIME_BUDGET_FIELDS,
     InvalidInvestigationBudget, InvestigationBudget, InvestigationRequest, StopReason,
 )
 from marketplace_agent.application.agent.service import MAX_COLLECTION_ROUNDS, InvestigationService
@@ -114,7 +114,8 @@ def _factory(args: argparse.Namespace, diagnostics: OllamaLimitDiagnostics | Non
     if args.provider == "ollama" and args.live and args.model in APPROVED_OLLAMA_MODELS:
         return lambda: OllamaProvider(
             args.model, base_url=load_ollama_url(args.ollama_url), context_tokens=args.ollama_context_tokens,
-            think=args.ollama_think, temperature=args.ollama_temperature, final_schema=PRELIMINARY_ANALYSIS_SCHEMA,
+            think=args.ollama_think, temperature=args.ollama_temperature,
+            final_schema=(DEDICATED_SYNTHESIS_SCHEMA if args.collection_rounds is not None else PRELIMINARY_ANALYSIS_SCHEMA),
             on_limited_response=diagnostics.observe if diagnostics else None,
         )
     raise ValueError("Live investigation requires --live, an explicit --provider and an approved --model.")
@@ -193,6 +194,8 @@ def run_investigation(args: argparse.Namespace) -> int:
         print("Investigation failed (database_unavailable). A readable, compatible database is required.", file=sys.stderr)
         return 1
     payload = asdict(result)
+    if result.interpretation is None:
+        del payload["interpretation"]
     if diagnostics is not None:
         payload["ollama_limit_diagnostics"] = diagnostics.report(result.run_id)
     if args.provider == "ollama":

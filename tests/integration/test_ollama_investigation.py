@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from marketplace_agent.application.agent.contracts import (
-    PRELIMINARY_ANALYSIS_SCHEMA, InvestigationBudget, InvestigationRequest, StopReason,
+    DEDICATED_SYNTHESIS_SCHEMA, PRELIMINARY_ANALYSIS_SCHEMA, InvestigationBudget, InvestigationRequest, StopReason,
 )
 from marketplace_agent.application.agent.service import (
     AUTHORIZED_SCOPE_INSTRUCTION, BASE_INVESTIGATION_INSTRUCTION, InvestigationService,
@@ -256,7 +256,7 @@ def _synthesis_run(database, exchange, monkeypatch, capsys, *options):
 
 @pytest.mark.parametrize(("citations", "stop"), [(["call-1", "call-3"], "completed"),
                                                 (["call-1"], "insufficient_evidence")])
-def test_first_successful_batch_moves_to_fresh_synthesis_without_tools(database, monkeypatch, capsys, citations, stop):
+def test_first_sufficient_batch_moves_to_fresh_synthesis_without_tools(database, monkeypatch, capsys, citations, stop):
     with connect(database, writable=True) as connection:
         connection.executemany(
             """INSERT INTO listings SELECT ?, seller_id, category_id, product_family_id, region, condition,
@@ -273,7 +273,7 @@ def test_first_successful_batch_moves_to_fresh_synthesis_without_tools(database,
     assert result["counters"]["tools_rejected"] == 1
     assert [event["stage"] for event in result["trace"] if event["outcome"] == "started"] == ["collection", "synthesis"]
     assert len(collect["tools"]) == 6 and "format" not in collect
-    assert "tools" not in synthesize and synthesize["format"] == PRELIMINARY_ANALYSIS_SCHEMA
+    assert "tools" not in synthesize and synthesize["format"] == DEDICATED_SYNTHESIS_SCHEMA
     assert len(synthesize["messages"]) == 2 and [m["role"] for m in synthesize["messages"]] == ["system", "user"]
     assert all(payload["truncate"] is payload["shift"] is False and payload["model"] == MODEL
                for payload in (collect, synthesize))
@@ -284,6 +284,70 @@ def test_first_successful_batch_moves_to_fresh_synthesis_without_tools(database,
     assert evidence["conversion_assessment_basis"] == {"available": True, "listing_metrics_call_id": "call-1",
                                                        "reference_call_ids": ["call-3"]}
     assert "out-of-scope" not in dumps(synthesize) and evidence["collection_found_new_evidence"] is True
+
+
+@pytest.mark.parametrize("reference", ["get_seller_metrics", "get_category_metrics"])
+def test_collection_guides_a_reference_gap_and_reuses_duplicate_reads(database, monkeypatch, capsys, reference):
+    with connect(database, writable=True) as connection:
+        connection.execute(
+            """INSERT INTO listings SELECT 'other', seller_id, category_id, product_family_id, region, condition,
+               title, description, price_cents, photo_count, published_at FROM listings WHERE id='subject'""",
+        )
+        connection.execute("INSERT INTO listing_metric_days VALUES ('other', '2026-11-30', 100, NULL)")
+
+    first = completion(calls=[tool("get_listing_metrics", native_id="metrics")])
+    hypothesis = {"statement": "Differences in visibility may be relevant.", "evidence_call_ids": ["call-1", "call-3"]}
+    recommendation = {"statement": "Check visibility across covered listing days.", "evidence_call_ids": ["call-3"]}
+    uncertainty = "The observed association does not establish a cause."
+    second = completion(calls=[tool("get_listing_metrics"), tool(reference)])
+    exchange = Exchange(first, second, completion(dumps({
+        "summary": "Consider visibility with the available reference.", "evidence_call_ids": ["call-1", "call-3"],
+        "uncertainties": [uncertainty], "hypotheses": [hypothesis], "recommendations": [recommendation],
+    })))
+    status, result, (initial, continuation, synthesis) = _synthesis_run(database, exchange, monkeypatch, capsys)
+    assert status == 0 and result["stop_reason"] == "completed"
+    assert continuation["messages"][:2] == initial["messages"] and continuation["messages"][2] == first["message"]
+    delivered = continuation["messages"][-1]
+    assert delivered["tool_call_id"] == "metrics" and loads(delivered["content"])["call_id"] == "call-1"
+    assert loads(delivered["content"])["payload"]["investigation_guidance"] == {
+        "assessment_gap": "usable_reference_missing", "completed_single_response_reads": ["get_listing_metrics"],
+    }
+    counters = result["counters"]
+    assert counters["llm_calls"] == counters["tools_requested"] == counters["tools_admitted"] == 3
+    assert (counters["tools_executed"], counters["tools_reused"], counters["tools_rejected"]) == (2, 1, 0)
+    assert result["evidence"][1]["original_call_id"] == "call-1" and result["evidence"][1]["excerpt"] is None
+    assert "investigation_guidance" not in dumps(result["facts"]) and "investigation_guidance" not in dumps(synthesis)
+    assert result["analysis"]["uncertainties"] == [uncertainty]
+    assert result["interpretation"] == {"hypotheses": [hypothesis], "recommendations": [recommendation]}
+    assert [item["call_id"] for item in result["facts"]["evidence"]] == ["call-1", "call-3"]
+
+
+def test_collection_reports_unavailable_listing_coverage_and_respects_the_models_stop(database, monkeypatch, capsys):
+    with connect(database, writable=True) as connection:
+        connection.execute("DELETE FROM listing_metric_days")
+
+    insufficient = completion(dumps({"summary": "Coverage is missing.", "evidence_call_ids": ["call-1"],
+                                     "uncertainties": ["insufficient_evidence"], "hypotheses": [], "recommendations": []}))
+
+    def exchange():
+        return Exchange(completion(calls=[tool("get_listing_metrics")]),
+                        completion("No additional read can restore listing coverage."), insufficient)
+
+    status, result, (_, continuation, synthesis) = _synthesis_run(database, exchange(), monkeypatch, capsys)
+    guidance = loads(continuation["messages"][-1]["content"])["payload"]["investigation_guidance"]
+    assert guidance["assessment_gap"] == "listing_contact_rate_unavailable" and guidance["reason"] == "no_coverage"
+    assert status == 1 and result["stop_reason"] == "insufficient_evidence"
+    assert result["interpretation"] == {"hypotheses": [], "recommendations": []}
+    assert result["counters"]["tools_executed"] == 1 and result["facts"]["evidence"][0]["payload"]["contact_rate"] is None
+    assert loads(synthesis["messages"][-1]["content"])["collection_found_new_evidence"] is True
+
+    context_limit = result["counters"]["context_bytes_sent"] - 1
+    status, bounded, (_, continuation, _) = _synthesis_run(database, exchange(), monkeypatch, capsys,
+                                                            "--context-bytes", str(context_limit))
+    payload = loads(continuation["messages"][-1]["content"])["payload"]
+    assert "investigation_guidance" not in payload and payload["contact_rate"] is None
+    assert status == 1 and bounded["stop_reason"] == result["stop_reason"]
+    assert bounded["facts"] == result["facts"] and bounded["counters"]["context_bytes_sent"] <= context_limit
 
 
 def test_collection_replays_invalid_call_feedback_and_reserves_the_last_turn_for_synthesis(database, monkeypatch, capsys):
@@ -321,10 +385,22 @@ def test_reserving_synthesis_leaves_an_insufficient_result_when_collection_yield
 ])
 def test_synthesis_rejects_invalid_or_limited_output_and_keeps_prior_evidence(database, monkeypatch, capsys, response, reason):
     exchange = Exchange(completion(calls=[tool("get_listing_metrics")]), response)
-    status, result, _ = _synthesis_run(database, exchange, monkeypatch, capsys)
+    status, result, _ = _synthesis_run(database, exchange, monkeypatch, capsys, "--collection-rounds", "1")
     assert status == 1 and result["stop_reason"] == reason and result["analysis"] is None
     assert result["counters"]["tools_executed"] == 1 and [ref["call_id"] for ref in result["evidence"]] == ["call-1"]
     assert result["facts"]["evidence"][0]["payload"]["views"]["observed"] == 123
+
+
+@pytest.mark.parametrize("references", [["invented"], ["call-2"], ["call-1", "call-1"], []])
+def test_synthesis_proposals_require_unique_cited_original_evidence(database, monkeypatch, capsys, references):
+    exchange = Exchange(completion(calls=[tool("get_listing_metrics"), tool("get_listing_metrics")]), completion(dumps({
+        "summary": "Fixture evidence.", "evidence_call_ids": ["call-1"], "uncertainties": [],
+        "hypotheses": [{"statement": "Check visibility.", "evidence_call_ids": references}], "recommendations": [],
+    })))
+    status, result, _ = _synthesis_run(database, exchange, monkeypatch, capsys, "--collection-rounds", "1")
+    assert status == 1 and result["stop_reason"] == "invalid_final" and result["analysis"] is None
+    assert "interpretation" not in result and result["facts"]["evidence"][0]["call_id"] == "call-1"
+    assert result["counters"]["tools_reused"] == 1
 
 
 @pytest.mark.parametrize("listing_has_coverage", [True, False], ids=["jacket-regression", "cavaquinho-regression"])
@@ -355,7 +431,7 @@ def test_cli_facts_come_from_scoped_reads_even_when_model_text_distorts_them(
     misleading = "The seller rate is higher, the listing has a 91% contact rate, the SLA was met, and there were no sales."
     reply = completion(dumps({"summary": misleading, "evidence_call_ids": ["call-1", "call-2"], "uncertainties": []}))
     status, result, _ = _synthesis_run(database, Exchange(completion(calls=calls), reply), monkeypatch, capsys,
-                                      "--response-hours", "1")
+                                      "--response-hours", "1", "--collection-rounds", "1")
 
     facts = result["facts"]
     records = {entry["call_id"]: entry["payload"] for entry in facts["evidence"]}
@@ -386,10 +462,11 @@ def test_cli_facts_come_from_scoped_reads_even_when_model_text_distorts_them(
 def test_synthesis_charges_its_prompt_against_the_global_context_budget(database, monkeypatch, capsys):
     first = completion(calls=[tool("get_listing_metrics")])
     exchange = Exchange(first, final(["call-1"]))
-    _, result, _ = _synthesis_run(database, exchange, monkeypatch, capsys)
+    _, result, _ = _synthesis_run(database, exchange, monkeypatch, capsys, "--collection-rounds", "1")
     context_limit = result["counters"]["context_bytes_sent"] - 1
     exchange = Exchange(first)
-    status, result, requests = _synthesis_run(database, exchange, monkeypatch, capsys, "--context-bytes", str(context_limit))
+    status, result, requests = _synthesis_run(database, exchange, monkeypatch, capsys, "--context-bytes", str(context_limit),
+                                               "--collection-rounds", "1")
     assert status == 1 and result["stop_reason"] == "context_budget" and len(requests) == 1
     assert result["analysis"] is None and result["counters"]["context_bytes_sent"] <= context_limit
 
@@ -557,7 +634,7 @@ def test_experimental_wire_differs_from_historical_baseline_only_by_selected_var
     assert "unexpected_argument_names" not in report
 
 
-def test_production_wire_matches_experiment_f_except_context(database):
+def test_production_wire_adds_policy_to_experiment_f_and_keeps_the_wire_contract(database):
     turns = (completion(calls=[tool("get_listing", {"seller_id": "other-seller"}), tool("get_listing_metrics")]),
              final(["call-2"]))
     production, experimental = (Exchange(*turns) for _ in range(2))
@@ -568,7 +645,13 @@ def test_production_wire_matches_experiment_f_except_context(database):
     for live, fixture in zip(_chat_payloads(production), _chat_payloads(experimental), strict=True):
         assert live["options"] == {"num_ctx": 8192, "num_predict": 1024, "temperature": 0}
         live = {**live, "options": {**live["options"], "num_ctx": 4096}}
-        assert live == fixture
+        historical_prompt = fixture["messages"][0]["content"]
+        production_prompt = live["messages"][0]["content"]
+        assert production_prompt.startswith(historical_prompt + " ")
+        policy = production_prompt.removeprefix(historical_prompt + " ")
+        assert "Avoid repeating successful calls" in policy and "Request another conversation page only" in policy
+        expected_messages = [{**fixture["messages"][0], "content": production_prompt}, *fixture["messages"][1:]]
+        assert live == {**fixture, "messages": expected_messages}
     first, continuation = _chat_payloads(production)
     assert "Never pass scope identifiers, dates or regions" in first["messages"][0]["content"]
     assert all("empty JSON object" in entry["function"]["description"] for entry in first["tools"][:-1])

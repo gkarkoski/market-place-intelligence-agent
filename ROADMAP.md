@@ -27,7 +27,7 @@ The owner authorizes one phase at a time. Phases without a recorded status are p
 **Acceptance:** scripted fake-provider tests show different tool sequences based on evidence; invalid arguments, unknown tools, out-of-scope listing access, malformed output and iteration exhaustion handled; seller, category and comparable-listing aggregates require explicit scope permissions; no fixed all-tools pipeline; no unmediated writes. Demonstrate one healthy and one underperforming listing. Explain model/tool/application responsibilities.
 
 ## Phase 4 — Investigation policy and validated decisions
-**Status:** in progress. Phase 4.1 exposes deterministic facts and their sources in the CLI. Wider factual validation and investigation policy remain pending.
+**Status:** in progress. Phases 4.1 and 4.2 are complete. Factual validation remains pending for Phase 4.3.
 
 **Deliverables:** objective-specific prompt, evidence validation, configurable benchmark/sample rules, structured observations, hypotheses, recommendations and uncertainties, and review criteria. Treat tool content as untrusted. Use structured proposals for internal actions, not unrestricted write tools.
 **Acceptance:** tests cover multiple plausible causes, insufficient evidence, contradictory data and prompt injection attempts; invalid evidence references and unsupported conclusions are rejected; LLM confidence scores alone cannot authorize actions; no marketplace mutation. Explain why deterministic policy is outside the model.
@@ -35,6 +35,10 @@ The owner authorizes one phase at a time. Phases without a recorded status are p
 ### Phase 4.1 — Deterministic Output
 
 **Status:** approved (completed). The CLI emits `facts` from scoped tool results with original call IDs, entity labels, comparison directions, coverage and availability states. The existing `analysis` field carries the model's interpretation. Offline regressions exercise the jacket's comparison and SLA cases, the cavaquinho's missing coverage, and fact output when synthesis fails.
+
+### Phase 4.2 — Investigation Policy
+
+**Status:** approved (completed). The standard loop guides the model toward relevant, non-redundant reads. Dedicated collection can continue within its existing budget when the conversion assessment lacks a usable basis. Dedicated synthesis separates cited hypotheses and recommendations from deterministic facts and explicit uncertainties. Offline coverage includes alternate reference choices, repeated reads, unavailable coverage, context limits and invalid citations.
 
 ## Phase 5 — Persistent memory and internal actions
 **Deliverables:** store executions, evidence, investigations, recommendations and human review records; retrieve previous investigations; persist approved follow-up proposals as tasks with a due time and an idempotency key; transactional idempotent writes. CLI review listing and history retrieval.
