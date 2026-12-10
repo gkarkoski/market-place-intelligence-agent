@@ -125,6 +125,12 @@ PRELIMINARY_ANALYSIS_SCHEMA: JsonObject = {
 }
 
 
+class DecisionStatus(StrEnum):
+    SUPPORTED = "supported"
+    NOT_SUPPORTED = "not_supported"
+    INCONCLUSIVE = "inconclusive"
+
+
 @dataclass(frozen=True, slots=True)
 class FactCheck:
     field: str
@@ -132,22 +138,23 @@ class FactCheck:
 
 
 @dataclass(frozen=True, slots=True)
+class RejectedFactCheck:
+    code: str
+    field_path: str
+    status: DecisionStatus = field(default=DecisionStatus.NOT_SUPPORTED, init=False)
+
+
+@dataclass(frozen=True, slots=True)
 class EvidenceProposal:
     statement: str
     evidence_call_ids: tuple[str, ...]
-    fact_checks: tuple[FactCheck, ...] = ()
+    fact_checks: tuple[FactCheck | RejectedFactCheck, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class InvestigationInterpretation:
     hypotheses: tuple[EvidenceProposal, ...]
     recommendations: tuple[EvidenceProposal, ...]
-
-
-class DecisionStatus(StrEnum):
-    SUPPORTED = "supported"
-    NOT_SUPPORTED = "not_supported"
-    INCONCLUSIVE = "inconclusive"
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,7 +169,7 @@ class FactCheckResult:
 @dataclass(frozen=True, slots=True)
 class DecisionReview:
     basis_status: DecisionStatus
-    checks: tuple[FactCheckResult, ...]
+    checks: tuple[FactCheckResult | RejectedFactCheck, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,6 +252,8 @@ class TraceEvent:
     usage: TokenUsage | None = None
     argument_validation: ArgumentValidation | None = None
     provider_diagnostic: ProviderDiagnostic | None = None
+    field_path: str | None = None
+    assessment_gap: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -272,7 +272,10 @@ def test_first_sufficient_batch_moves_to_fresh_synthesis_without_tools(database,
     assert result["counters"]["llm_calls"] == 2 and result["counters"]["tools_executed"] == 2
     assert result["counters"]["tools_rejected"] == 1
     assert [event["stage"] for event in result["trace"] if event["outcome"] == "started"] == ["collection", "synthesis"]
+    assert all(event["outcome"] != "ended_with_open_gap" for event in result["trace"])
     assert len(collect["tools"]) == 6 and "format" not in collect
+    assert "Batch independent, complementary reads" in collect["messages"][0]["content"]
+    assert "Collection rounds remaining, including this round: 2." in collect["messages"][0]["content"]
     assert "tools" not in synthesize and synthesize["format"] == DEDICATED_SYNTHESIS_SCHEMA
     assert len(synthesize["messages"]) == 2 and [m["role"] for m in synthesize["messages"]] == ["system", "user"]
     assert all(payload["truncate"] is payload["shift"] is False and payload["model"] == MODEL
@@ -314,6 +317,7 @@ def test_collection_guides_a_reference_gap_and_reuses_duplicate_reads(database, 
     assert delivered["tool_call_id"] == "metrics" and loads(delivered["content"])["call_id"] == "call-1"
     assert loads(delivered["content"])["payload"]["investigation_guidance"] == {
         "assessment_gap": "usable_reference_missing", "completed_single_response_reads": ["get_listing_metrics"],
+        "collection_rounds_remaining": 1,
     }
     counters = result["counters"]
     assert counters["llm_calls"] == counters["tools_requested"] == counters["tools_admitted"] == 3
@@ -331,6 +335,10 @@ def test_collection_guides_a_reference_gap_and_reuses_duplicate_reads(database, 
                                                  "observed": None,
                                              }]}]}
     assert [item["call_id"] for item in result["facts"]["evidence"]] == ["call-1", "call-3"]
+    fields = loads(synthesis["messages"][-1]["content"])["checkable_fields"]
+    comparison_field = recommendation["fact_checks"][0]["field"]
+    assert [group["evidence_call_ids"] for group in fields if comparison_field in group["fields"]] == [["call-1", "call-3"]]
+    assert all("call-2" not in group["evidence_call_ids"] for group in fields)
 
 
 def test_collection_reports_unavailable_listing_coverage_and_respects_the_models_stop(database, monkeypatch, capsys):
@@ -347,10 +355,15 @@ def test_collection_reports_unavailable_listing_coverage_and_respects_the_models
     status, result, (_, continuation, synthesis) = _synthesis_run(database, exchange(), monkeypatch, capsys)
     guidance = loads(continuation["messages"][-1]["content"])["payload"]["investigation_guidance"]
     assert guidance["assessment_gap"] == "listing_contact_rate_unavailable" and guidance["reason"] == "no_coverage"
+    assert guidance["collection_rounds_remaining"] == 1
     assert status == 1 and result["stop_reason"] == "insufficient_evidence"
     assert result["interpretation"] == {"hypotheses": [], "recommendations": []}
     assert result["counters"]["tools_executed"] == 1 and result["facts"]["evidence"][0]["payload"]["contact_rate"] is None
     assert loads(synthesis["messages"][-1]["content"])["collection_found_new_evidence"] is True
+    gap, = [event for event in result["trace"] if event["outcome"] == "ended_with_open_gap"]
+    assert (gap["stage"], gap["code"], gap["assessment_gap"]) == (
+        "collection", "model_stopped", "listing_contact_rate_unavailable",
+    )
 
     context_limit = result["counters"]["context_bytes_sent"] - 1
     status, bounded, (_, continuation, _) = _synthesis_run(database, exchange(), monkeypatch, capsys,
@@ -359,6 +372,19 @@ def test_collection_reports_unavailable_listing_coverage_and_respects_the_models
     assert "investigation_guidance" not in payload and payload["contact_rate"] is None
     assert status == 1 and bounded["stop_reason"] == result["stop_reason"]
     assert bounded["facts"] == result["facts"] and bounded["counters"]["context_bytes_sent"] <= context_limit
+
+
+def test_collection_traces_a_reference_gap_at_round_limit_after_two_successful_reads(database, monkeypatch, capsys):
+    exchange = Exchange(completion(calls=[tool("get_listing")]), completion(calls=[tool("get_listing_metrics")]),
+                        final(["call-1", "call-2"]))
+    status, result, (_, continuation, synthesis) = _synthesis_run(database, exchange, monkeypatch, capsys)
+    guidance = loads(continuation["messages"][-1]["content"])["payload"]["investigation_guidance"]
+    assert guidance["assessment_gap"] == "listing_metrics_missing" and guidance["collection_rounds_remaining"] == 1
+    gap, = [event for event in result["trace"] if event["outcome"] == "ended_with_open_gap"]
+    assert gap["code"] == "round_limit" and gap["assessment_gap"] == "usable_reference_missing"
+    assert status == 1 and result["stop_reason"] == "insufficient_evidence"
+    assert result["counters"]["llm_calls"] == 3 and result["counters"]["tools_executed"] == 2
+    assert "tools" not in synthesis
 
 
 def test_collection_replays_invalid_call_feedback_and_reserves_the_last_turn_for_synthesis(database, monkeypatch, capsys):
@@ -385,21 +411,28 @@ def test_reserving_synthesis_leaves_an_insufficient_result_when_collection_yield
     assert status == 1 and result["stop_reason"] == "insufficient_evidence" and result["evidence_status"] == "insufficient"
     assert result["analysis"]["uncertainties"] == ["insufficient_evidence"]
     assert result["counters"]["llm_calls"] == len(requests) == collection_turns + 1
+    assert f"Collection rounds remaining, including this round: {collection_turns}." in requests[0]["messages"][0]["content"]
     assert loads(requests[-1]["messages"][-1]["content"])["evidence"] == []
 
 
-@pytest.mark.parametrize(("response", "reason"), [
-    (final(["unknown"]), "invalid_final"),
-    (completion('{"summary":"unfinished'), "invalid_final"),
-    (completion("partial", calls=[tool("get_listing")], reason="length"), "provider_limit"),
-    (completion(calls=[tool("get_listing")]), "invalid_protocol"),
+@pytest.mark.parametrize(("response", "reason", "diagnosis"), [
+    (final(["private-provider-value"]), "invalid_final", ("invalid_evidence_reference", "$.evidence_call_ids[0]")),
+    (completion('{"summary":"private-provider-value'), "invalid_final", ("invalid_json", "$")),
+    (completion("partial", calls=[tool("get_listing")], reason="length"), "provider_limit", None),
+    (completion(calls=[tool("get_listing")]), "invalid_protocol", None),
 ])
-def test_synthesis_rejects_invalid_or_limited_output_and_keeps_prior_evidence(database, monkeypatch, capsys, response, reason):
+def test_synthesis_rejects_invalid_or_limited_output_and_keeps_prior_evidence(
+    database, monkeypatch, capsys, response, reason, diagnosis,
+):
     exchange = Exchange(completion(calls=[tool("get_listing_metrics")]), response)
     status, result, _ = _synthesis_run(database, exchange, monkeypatch, capsys, "--collection-rounds", "1")
     assert status == 1 and result["stop_reason"] == reason and result["analysis"] is None
     assert result["counters"]["tools_executed"] == 1 and [ref["call_id"] for ref in result["evidence"]] == ["call-1"]
     assert result["facts"]["evidence"][0]["payload"]["views"]["observed"] == 123
+    failures = [(event["code"], event["field_path"]) for event in result["trace"]
+                if event["stage"] == "synthesis" and event["outcome"] == "invalid_final"]
+    assert failures == ([diagnosis] if diagnosis else [])
+    assert "private-provider-value" not in dumps(result)
 
 
 @pytest.mark.parametrize("references", [["invented"], ["call-2"], ["call-1", "call-1"], []])
@@ -415,19 +448,50 @@ def test_synthesis_proposals_require_unique_cited_original_evidence(database, mo
     assert result["counters"]["tools_reused"] == 1
 
 
-@pytest.mark.parametrize("checks", [
-    [{"field": "listing.contact_rate", "expected": None}],
-    [{"field": "listing.contact_rate", "expected": float("nan")}],
-    [{"field": "listing.contact_rate", "expected": 0}] * 2,
+@pytest.mark.parametrize(("invalid_check", "code", "suffix"), [
+    ({"field": "listing.contact_rate", "expected": None}, "invalid_fact_check_value", ".expected"),
+    ({"field": "listing.contact_rate", "expected": float("nan")}, "invalid_fact_check_value", ".expected"),
+    ({"field": "listing.views.observed", "expected": 123}, "duplicate_fact_check", ".field"),
+    ({"field": "private-provider-value", "expected": 0}, "invalid_fact_check_field", ".field"),
+    ({"private-provider-value": 0}, "invalid_fact_check_fields", ""),
 ])
-def test_synthesis_rejects_malformed_fact_checks_without_losing_facts(database, monkeypatch, capsys, checks):
+def test_synthesis_rejects_only_the_bad_premise(database, monkeypatch, capsys, invalid_check, code, suffix):
+    valid = {"field": "listing.views.observed", "expected": 123}
+    following = {"field": "listing.views.expected_days", "expected": 1}
+    recommendation = {"statement": "Review the covered day.", "evidence_call_ids": ["call-1"], "fact_checks": [following]}
     exchange = Exchange(completion(calls=[tool("get_listing_metrics")]), completion(dumps({
-        "summary": "Fixture premise.", "evidence_call_ids": ["call-1"], "uncertainties": [], "recommendations": [],
-        "hypotheses": [{"statement": "Check contact rate.", "evidence_call_ids": ["call-1"], "fact_checks": checks}],
+        "summary": "Fixture premise.", "evidence_call_ids": ["call-1"], "uncertainties": ["insufficient_evidence"],
+        "hypotheses": [{"statement": "Check coverage.", "evidence_call_ids": ["call-1"],
+                        "fact_checks": [valid, invalid_check, following]}],
+        "recommendations": [recommendation],
     })))
     status, result, _ = _synthesis_run(database, exchange, monkeypatch, capsys, "--collection-rounds", "1")
-    assert status == 1 and result["stop_reason"] == "invalid_final"
-    assert "decision_validation" not in result and result["facts"]["evidence"][0]["call_id"] == "call-1"
+    assert status == 1 and result["stop_reason"] == "insufficient_evidence"
+    assert result["analysis"]["summary"] == "Fixture premise." and result["facts"]["evidence"][0]["call_id"] == "call-1"
+    path = f"$.hypotheses[0].fact_checks[1]{suffix}"
+    rejected = {"code": code, "field_path": path, "status": "not_supported"}
+    hypothesis, = result["interpretation"]["hypotheses"]
+    assert hypothesis["fact_checks"] == [valid, rejected, following]
+    assert result["interpretation"]["recommendations"] == [recommendation]
+    review, = result["decision_validation"]["hypotheses"]
+    assert review["basis_status"] == "not_supported" and review["checks"][1] == rejected
+    assert [check["status"] for check in review["checks"]] == ["supported", "not_supported", "supported"]
+    assert result["decision_validation"]["recommendations"][0]["basis_status"] == "supported"
+    invalid, = [event for event in result["trace"] if event["stage"] == "synthesis" and event["outcome"] == "fact_check_rejected"]
+    assert invalid["code"] == code and invalid["field_path"] == path
+    assert "private-provider-value" not in dumps(result)
+
+
+@pytest.mark.parametrize("checks", [None, [{"field": "listing.views.observed", "expected": 123}] * 4])
+def test_synthesis_keeps_fact_check_array_shape_and_limit_strict(database, monkeypatch, capsys, checks):
+    exchange = Exchange(completion(calls=[tool("get_listing_metrics")]), completion(dumps({
+        "summary": "Fixture premise.", "evidence_call_ids": ["call-1"], "uncertainties": [], "recommendations": [],
+        "hypotheses": [{"statement": "Check visibility.", "evidence_call_ids": ["call-1"], "fact_checks": checks}],
+    })))
+    status, result, _ = _synthesis_run(database, exchange, monkeypatch, capsys, "--collection-rounds", "1")
+    assert status == 1 and result["stop_reason"] == "invalid_final" and result["analysis"] is None
+    invalid, = [event for event in result["trace"] if event["stage"] == "synthesis" and event["outcome"] == "invalid_final"]
+    assert (invalid["code"], invalid["field_path"]) == ("invalid_fact_checks", "$.hypotheses[0].fact_checks")
 
 
 @pytest.mark.parametrize("listing_has_coverage", [True, False], ids=["jacket-regression", "cavaquinho-regression"])
@@ -480,10 +544,17 @@ def test_cli_facts_come_from_scoped_reads_even_when_model_text_distorts_them(
     ]
     reply = completion(dumps({"summary": misleading, "evidence_call_ids": ["call-1", "call-2", "call-4"],
                               "uncertainties": [], "hypotheses": hypotheses, "recommendations": recommendations}))
-    status, result, _ = _synthesis_run(database, Exchange(completion(calls=calls), reply), monkeypatch, capsys,
-                                      "--response-hours", "1", "--collection-rounds", "1")
+    status, result, (_, synthesis) = _synthesis_run(database, Exchange(completion(calls=calls), reply), monkeypatch, capsys,
+                                                    "--response-hours", "1", "--collection-rounds", "1")
 
     facts = result["facts"]
+    catalog = loads(synthesis["messages"][-1]["content"])["checkable_fields"]
+    checkable = {field: group["evidence_call_ids"] for group in catalog for field in group["fields"]}
+    assert checkable["listing.sla.late"] == checkable["listing.sales.coverage"] == ["call-1"]
+    assert checkable["comparable_price_sample.availability"] == ["call-4"]
+    assert "comparable_price_sample.median_price_cents" not in checkable
+    assert all(set(ids).isdisjoint({"call-5", "call-6"}) for ids in checkable.values())
+    assert "checkable_fields" not in facts
     validation = result["decision_validation"]
     assert result["counters"]["llm_calls"] == 2 and result["counters"]["tools_executed"] == 6
     assert validation["model_text_status"] == "inconclusive" and causal not in dumps(facts)
@@ -511,6 +582,8 @@ def test_cli_facts_come_from_scoped_reads_even_when_model_text_distorts_them(
     seller_comparison = next(row for row in facts["comparisons"] if row["reference_entity"] == "seller")
     assert seller_comparison["evidence_call_ids"] == ["call-1", "call-2"]
     if listing_has_coverage:
+        assert checkable["listing.sales.observed"] == ["call-1"]
+        assert checkable["comparison.seller.listing_contact_rate_vs_reference"] == ["call-1", "call-2"]
         assert status == 0 and result["stop_reason"] == "completed"
         assert comparison["basis_status"] == "not_supported" and comparison["checks"][0]["observed"] == "higher"
         assert comparison["checks"][1]["reason"] == "contradicts_fact" and comparison["checks"][1]["observed"] == 1 / 200
@@ -519,6 +592,7 @@ def test_cli_facts_come_from_scoped_reads_even_when_model_text_distorts_them(
         assert seller_comparison["listing_contact_rate_vs_reference"] == "higher"
         assert listing["sales"] == {"observed": 0, "covered_days": 1, "expected_days": 2, "coverage": "partial"}
     else:
+        assert {"listing.contact_rate", "listing.sales.observed", "comparison.seller.listing_contact_rate_vs_reference"}.isdisjoint(checkable)
         assert status == 1 and result["stop_reason"] == "insufficient_evidence"
         assert comparison["basis_status"] == "inconclusive" and comparison["checks"][1]["reason"] == "value_unavailable"
         assert sales["checks"][0]["status"] == "inconclusive" and sales["checks"][0]["observed"] is None

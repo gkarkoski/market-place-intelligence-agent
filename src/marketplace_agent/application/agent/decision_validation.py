@@ -5,9 +5,9 @@ from math import isclose
 
 from marketplace_agent.application.agent.contracts import (
     DecisionReview, DecisionStatus, DecisionValidation, EvidenceProposal, FactCheck, FactCheckResult,
-    InvestigationInterpretation,
+    InvestigationInterpretation, RejectedFactCheck,
 )
-from marketplace_agent.application.interfaces.llm import JsonObject
+from marketplace_agent.application.interfaces.llm import JsonObject, JsonValue
 
 _Scalar = str | int | float | bool
 _FactIndex = dict[str, tuple[_Scalar | None, tuple[str, ...]]]
@@ -73,13 +73,26 @@ def _index_facts(facts: JsonObject) -> _FactIndex:
     return index
 
 
+def _unavailable(value: _Scalar | None) -> bool:
+    return value is None or value == "unavailable"
+
+
+def checkable_fields(facts: JsonObject) -> list[JsonValue]:
+    """Group available field paths by the original calls required to cite them."""
+    by_origin: dict[tuple[str, ...], list[str]] = {}
+    for field, (value, origins) in _index_facts(facts).items():
+        if not _unavailable(value):
+            by_origin.setdefault(origins, []).append(field)
+    return [{"evidence_call_ids": list(origins), "fields": fields} for origins, fields in by_origin.items()]
+
+
 def _check_fact(check: FactCheck, cited: set[str], facts: _FactIndex) -> FactCheckResult:
     if check.field not in facts:
         return FactCheckResult(check.field, DecisionStatus.INCONCLUSIVE, "fact_not_available")
     value, origins = facts[check.field]
     if not cited.issuperset(origins):
         return FactCheckResult(check.field, DecisionStatus.NOT_SUPPORTED, "missing_fact_citation", origins)
-    if value is None or value == "unavailable":
+    if _unavailable(value):
         return FactCheckResult(check.field, DecisionStatus.INCONCLUSIVE, "value_unavailable", origins, value)
     if value == check.expected and isinstance(value, bool) == isinstance(check.expected, bool):
         return FactCheckResult(check.field, DecisionStatus.SUPPORTED, "matched", origins, value)
@@ -90,7 +103,8 @@ def _check_fact(check: FactCheck, cited: set[str], facts: _FactIndex) -> FactChe
 
 def _review(proposal: EvidenceProposal, facts: _FactIndex) -> DecisionReview:
     cited = set(proposal.evidence_call_ids)
-    checks = tuple(_check_fact(check, cited, facts) for check in proposal.fact_checks)
+    checks = tuple(check if isinstance(check, RejectedFactCheck) else _check_fact(check, cited, facts)
+                   for check in proposal.fact_checks)
     if any(check.status is DecisionStatus.NOT_SUPPORTED for check in checks):
         status = DecisionStatus.NOT_SUPPORTED
     elif checks and all(check.status is DecisionStatus.SUPPORTED for check in checks):
