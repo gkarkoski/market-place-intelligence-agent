@@ -482,4 +482,18 @@ For I, use the two Windows CMD commands in [experiment H](#experiment-h--separat
 
 The maintainer approved the architecture, execution, autonomous collection and deterministic evidence sufficiency for the technical proof of concept. Full semantic accuracy remains unapproved. The jacket synthesis contained incorrect and contradictory comparisons. Review also found residual confusion about which entities owned reply metrics, omissions of relevant facts and evidence references, and incomplete factual verification of the generated text.
 
-Phase 3 is complete as a functional technical proof of concept with these limitations. The next phase should evaluate direct presentation of deterministic facts in the interface, with their source IDs and availability, and reserve the LLM for evidence-grounded hypotheses and recommendations. Work on presentation and semantic reliability remains in Phase 4.
+Phase 3 is complete as a functional technical proof of concept with these limitations. Phase 4 added direct presentation of deterministic facts with their source IDs and availability, and dedicated synthesis of hypotheses and recommendations.
+
+## Phase 4 integrated validation
+
+The final manual checks used the same synthetic listings and 28-day window as Experiment I, from November 3 to December 1, 2026, with the December 1 00:00 UTC cutoff. Both used local Ollama with `qwen2.5:7b`, an 8,192-token requested context, temperature 0, thinking `auto`, and up to 2,048 output tokens per generation. The app allowed at most two collection rounds. The elapsed times and token counts below come from the final CLI reports.
+
+| Listing | Run ID | Result | Elapsed | Input / output tokens | LLM calls | Tools executed / rejected |
+|---|---|---|---:|---:|---:|---:|
+| Jaqueta sarja Horizonte | `5a97fd281a1745a29c6b12002079f2b9` | `completed` | 17.793 s | 2,748 / 577 | 2 | 3 / 0 |
+| Cavaquinho Estação C3 | `171f8fd4c340471abe2362f65bca83b8` | `insufficient_evidence` | 10.494 s | 6,293 / 564 | 3 | 4 / 0 |
+
+- **Jaqueta.** The model gathered listing, seller, and category metrics in one batch. Four checks accepted the decimal representation of the two category and segment contact rates with `matched_with_tolerance`. The other two proposals had no structured checks and remained `inconclusive`. The prose incorrectly described the listing's on-time reply rate as lower than the category and segment. The structured facts show 88.89% for the listing, above 64.21% for the category and 68.73% for the segment.
+- **Cavaquinho.** Collection ended with an open gap after two rounds. View coverage was absent, so the listing contact rate was unavailable. Four malformed premises were isolated with `invalid_fact_check_field`, and all four affected proposals were `not_supported`. Two additional checks used a field absent from the fact index and remained `inconclusive`. The generated text called the unavailable contact rate low and attributed it to poor visibility. The observed data could not establish that cause.
+
+Phase 4 is approved for deterministic fact output, autonomous collection, and structured premise validation. A `supported` basis confirms only the cited structured premises. The status of the run covers operational completion and evidence sufficiency, while written explanations, causal conclusions, and action suitability still require semantic review. These two live runs confirm the corrections for these cases. General semantic accuracy and performance remain unmeasured.

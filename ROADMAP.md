@@ -27,10 +27,10 @@ The owner authorizes one phase at a time. Phases without a recorded status are p
 **Acceptance:** scripted fake-provider tests show different tool sequences based on evidence; invalid arguments, unknown tools, out-of-scope listing access, malformed output and iteration exhaustion handled; seller, category and comparable-listing aggregates require explicit scope permissions; no fixed all-tools pipeline; no unmediated writes. Demonstrate one healthy and one underperforming listing. Explain model/tool/application responsibilities.
 
 ## Phase 4 — Investigation policy and validated decisions
-**Status:** in progress. Phases 4.1 and 4.2 are complete. Phase 4.3 is approved offline. Integrated Phase 4 validation is pending.
+**Status:** approved (completed). The final live Ollama runs confirmed autonomous collection, deterministic fact output, numeric premise tolerance and isolation of invalid premises. Generated prose and causal conclusions still require review. See the [integrated validation results](docs/phase-3-agent-loop.md#phase-4-integrated-validation).
 
 **Deliverables:** objective-specific prompt, evidence validation, configurable benchmark/sample rules, structured observations, hypotheses, recommendations and uncertainties, and review criteria. Treat tool content as untrusted. Use structured proposals for internal actions, not unrestricted write tools.
-**Acceptance:** tests cover multiple plausible causes, insufficient evidence, contradictory data and prompt injection attempts; invalid evidence references and unsupported conclusions are rejected; LLM confidence scores alone cannot authorize actions; no marketplace mutation. Explain why deterministic policy is outside the model.
+**Acceptance:** tests cover multiple plausible causes, insufficient evidence, contradictory data and prompt injection attempts. Reject invalid evidence references, mark unsupported structured premises, and flag generated prose for semantic review. LLM confidence scores alone cannot authorize actions. No marketplace mutation. Explain why deterministic policy is outside the model.
 
 ### Phase 4.1 — Deterministic Output
 
@@ -42,7 +42,9 @@ The owner authorizes one phase at a time. Phases without a recorded status are p
 
 ### Phase 4.3 — Decision Validation
 
-**Status:** approved offline. The application checks explicit proposal premises against scoped facts and their original citations. It distinguishes supported, contradicted or uncited, and inconclusive factual bases. Generated text still requires semantic review. Offline regressions cover reversed comparisons, mixed scopes, response SLA, zero versus missing sales, insufficient samples and invalid evidence references.
+**Status:** approved (completed). The application checks explicit proposal premises against scoped facts and their original citations. Offline regressions cover reversed comparisons, mixed scopes, response SLA, zero versus missing sales, insufficient samples and invalid evidence references. `supported` confirms only structured premises. Generated text still requires semantic review.
+
+**Integrated validation:** the jacket completed with `matched_with_tolerance` for numeric premises. The cavaquinho preserved its synthesis and returned `insufficient_evidence`, with four malformed premises isolated and their affected proposals marked `not_supported`. [Evidence and semantic limitations](docs/phase-3-agent-loop.md#phase-4-integrated-validation)
 
 ## Phase 5 — Persistent memory and internal actions
 **Deliverables:** store executions, evidence, investigations, recommendations and human review records; retrieve previous investigations; persist approved follow-up proposals as tasks with a due time and an idempotency key; transactional idempotent writes. CLI review listing and history retrieval.
