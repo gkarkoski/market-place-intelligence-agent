@@ -126,9 +126,16 @@ PRELIMINARY_ANALYSIS_SCHEMA: JsonObject = {
 
 
 @dataclass(frozen=True, slots=True)
+class FactCheck:
+    field: str
+    expected: str | int | float | bool
+
+
+@dataclass(frozen=True, slots=True)
 class EvidenceProposal:
     statement: str
     evidence_call_ids: tuple[str, ...]
+    fact_checks: tuple[FactCheck, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,15 +144,57 @@ class InvestigationInterpretation:
     recommendations: tuple[EvidenceProposal, ...]
 
 
+class DecisionStatus(StrEnum):
+    SUPPORTED = "supported"
+    NOT_SUPPORTED = "not_supported"
+    INCONCLUSIVE = "inconclusive"
+
+
+@dataclass(frozen=True, slots=True)
+class FactCheckResult:
+    field: str
+    status: DecisionStatus
+    reason: str
+    evidence_call_ids: tuple[str, ...] = ()
+    observed: str | int | float | bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionReview:
+    basis_status: DecisionStatus
+    checks: tuple[FactCheckResult, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionValidation:
+    model_text_status: DecisionStatus
+    hypotheses: tuple[DecisionReview, ...]
+    recommendations: tuple[DecisionReview, ...]
+
+
 PROPOSAL_MAX_COUNT = 3
 PROPOSAL_MAX_LENGTH = 300
+FACT_CHECK_MAX_COUNT = 3
+FACT_CHECK_FIELD_MAX_LENGTH = 96
+FACT_CHECK_VALUE_MAX_LENGTH = 64
 _PROPOSALS_SCHEMA: JsonObject = {
     "type": "array", "maxItems": PROPOSAL_MAX_COUNT,
     "items": {
-        "type": "object", "additionalProperties": False, "required": ["statement", "evidence_call_ids"],
+        "type": "object", "additionalProperties": False, "required": ["statement", "evidence_call_ids", "fact_checks"],
         "properties": {
             "statement": {"type": "string", "minLength": 1, "maxLength": PROPOSAL_MAX_LENGTH},
             "evidence_call_ids": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+            "fact_checks": {
+                "type": "array", "maxItems": FACT_CHECK_MAX_COUNT,
+                "items": {
+                    "type": "object", "additionalProperties": False, "required": ["field", "expected"],
+                    "properties": {
+                        "field": {"type": "string", "minLength": 1, "maxLength": FACT_CHECK_FIELD_MAX_LENGTH},
+                        "expected": {"anyOf": [{"type": "number"}, {"type": "boolean"},
+                                               {"type": "string", "minLength": 1, "maxLength": FACT_CHECK_VALUE_MAX_LENGTH}]},
+                    },
+                },
+            },
         },
     },
 }
@@ -235,3 +284,4 @@ class InvestigationResult:
     retry_after_seconds: float | None = None
     facts: JsonObject = field(default_factory=dict)
     interpretation: InvestigationInterpretation | None = None
+    decision_validation: DecisionValidation | None = None

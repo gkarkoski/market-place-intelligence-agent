@@ -155,6 +155,7 @@ def test_final_without_tools_and_provider_cleanup():
     assert result.counters.tools_executed == 0
     assert "Avoid repeating successful calls" in fake.requests[0].system_instruction
     assert result.interpretation is None
+    assert result.decision_validation is not None and result.decision_validation.model_text_status == "inconclusive"
     assert fake.closed
 
 

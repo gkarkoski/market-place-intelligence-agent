@@ -14,10 +14,11 @@ from uuid import uuid4
 
 from marketplace_agent.application.agent.contracts import (
     ANALYSIS_SUMMARY_MAX_LENGTH, ANALYSIS_UNCERTAINTIES_MAX_COUNT, ANALYSIS_UNCERTAINTY_MAX_LENGTH,
-    PROPOSAL_MAX_COUNT, PROPOSAL_MAX_LENGTH, ArgumentValidation, EvidenceProposal, EvidenceRef, InvestigationInterpretation,
-    InvestigationRequest, InvestigationResult, InvestigationScope, PreliminaryAnalysis, RunCounters, StopReason,
-    TraceEvent, UsageMeasure,
+    FACT_CHECK_FIELD_MAX_LENGTH, FACT_CHECK_MAX_COUNT, FACT_CHECK_VALUE_MAX_LENGTH, PROPOSAL_MAX_COUNT, PROPOSAL_MAX_LENGTH,
+    ArgumentValidation, EvidenceProposal, EvidenceRef, FactCheck, InvestigationInterpretation, InvestigationRequest,
+    InvestigationResult, InvestigationScope, PreliminaryAnalysis, RunCounters, StopReason, TraceEvent, UsageMeasure,
 )
+from marketplace_agent.application.agent.decision_validation import review_decisions
 from marketplace_agent.application.agent.synthesis_facts import prepare_synthesis_facts
 from marketplace_agent.application.interfaces.investigation_reads import (
     ConversationPosition, InvestigationReadError, InvestigationReader,
@@ -72,6 +73,11 @@ _SYNTHESIS_INSTRUCTION = (
     "Each hypothesis is a possible explanation, and each recommendation is a suggested next check. "
     "For each, provide a statement and the original evidence_call_ids that support considering it. "
     "Include those IDs in the top-level evidence_call_ids. Use empty arrays when the evidence does not support a proposal. "
+    "Each proposal also includes fact_checks with up to three objects {field, expected} for its factual premises. "
+    "Use the entity and field path as shown in the facts, such as listing.sla.late, category.contact_rate, or "
+    "comparable_price_sample.listing_price_vs_median. For a comparison, use comparison.<reference_entity>.<field> "
+    "and cite both source calls. Copy expected values exactly for true premises, using rates as proportions and prices in cents. "
+    "Use an empty fact_checks array if no factual premise is checkable. State hypotheses as possibilities. "
     "Put unresolved questions and missing data in uncertainties. "
     "When the conversion assessment basis is available, cite its listing metrics ID and a relevant reference ID. "
     "Include the exact uncertainty insufficient_evidence when the basis is unavailable or the evidence cannot support a useful conclusion."
@@ -129,17 +135,37 @@ def _parse_analysis(value: JsonObject, allowed: set[str]) -> PreliminaryAnalysis
     return PreliminaryAnalysis(summary, tuple(references), tuple(uncertainties))
 
 
+def _parse_fact_checks(items: object) -> tuple[FactCheck, ...]:
+    if not isinstance(items, list) or len(items) > FACT_CHECK_MAX_COUNT:
+        raise _Stop(StopReason.INVALID_FINAL)
+    checks = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict) or item.keys() != {"field", "expected"}:
+            raise _Stop(StopReason.INVALID_FINAL)
+        field, expected = item["field"], item["expected"]
+        if (not _valid_text(field, FACT_CHECK_FIELD_MAX_LENGTH) or field in seen
+                or not fullmatch(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+", field)):
+            raise _Stop(StopReason.INVALID_FINAL)
+        if not (type(expected) in (bool, int) or (type(expected) is float and isfinite(expected))
+                or _valid_text(expected, FACT_CHECK_VALUE_MAX_LENGTH)):
+            raise _Stop(StopReason.INVALID_FINAL)
+        seen.add(field)
+        checks.append(FactCheck(field, expected))
+    return tuple(checks)
+
+
 def _parse_proposals(items: object, allowed: set[str]) -> tuple[EvidenceProposal, ...]:
     if not isinstance(items, list) or len(items) > PROPOSAL_MAX_COUNT:
         raise _Stop(StopReason.INVALID_FINAL)
     proposals = []
     for item in items:
-        if not isinstance(item, dict) or item.keys() != {"statement", "evidence_call_ids"}:
+        if not isinstance(item, dict) or item.keys() - {"fact_checks"} != {"statement", "evidence_call_ids"}:
             raise _Stop(StopReason.INVALID_FINAL)
         statement, references = item["statement"], item["evidence_call_ids"]
         if not _valid_text(statement, PROPOSAL_MAX_LENGTH) or not references or not _valid_references(references, allowed):
             raise _Stop(StopReason.INVALID_FINAL)
-        proposals.append(EvidenceProposal(statement, tuple(references)))
+        proposals.append(EvidenceProposal(statement, tuple(references), _parse_fact_checks(item.get("fact_checks", []))))
     return tuple(proposals)
 
 
@@ -240,6 +266,8 @@ class InvestigationService:
                         error_code = error.code.value
                 else:
                     run.record("provider", "closed")
+        facts = run.output_facts()
+        validation = review_decisions(facts, interpretation) if analysis is not None else None
         if analysis is not None and run.remaining() <= 0:
             reason = StopReason.DEADLINE
         run.record("run", reason.value, code=error_code)
@@ -252,7 +280,7 @@ class InvestigationService:
             run.id, request.listing_id, self._provider, self._model, reason, run.elapsed_ms(), analysis,
             evidence_status, tuple(run.evidence.values()), run.counters(), run.usage(),
             tuple(run.events), error_code, provider_error.retryable if provider_error else None, retry_after,
-            facts=run.output_facts(), interpretation=interpretation if analysis is not None else None,
+            facts=facts, interpretation=interpretation if analysis is not None else None, decision_validation=validation,
         )
 
 

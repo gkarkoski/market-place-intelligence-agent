@@ -297,7 +297,10 @@ def test_collection_guides_a_reference_gap_and_reuses_duplicate_reads(database, 
 
     first = completion(calls=[tool("get_listing_metrics", native_id="metrics")])
     hypothesis = {"statement": "Differences in visibility may be relevant.", "evidence_call_ids": ["call-1", "call-3"]}
-    recommendation = {"statement": "Check visibility across covered listing days.", "evidence_call_ids": ["call-3"]}
+    reference_entity = "seller" if reference == "get_seller_metrics" else "category"
+    recommendation = {"statement": "Compare visibility across covered listing days.", "evidence_call_ids": ["call-3"],
+                      "fact_checks": [{"field": f"comparison.{reference_entity}.listing_contact_rate_vs_reference",
+                                       "expected": "equal"}]}
     uncertainty = "The observed association does not establish a cause."
     second = completion(calls=[tool("get_listing_metrics"), tool(reference)])
     exchange = Exchange(first, second, completion(dumps({
@@ -318,7 +321,15 @@ def test_collection_guides_a_reference_gap_and_reuses_duplicate_reads(database, 
     assert result["evidence"][1]["original_call_id"] == "call-1" and result["evidence"][1]["excerpt"] is None
     assert "investigation_guidance" not in dumps(result["facts"]) and "investigation_guidance" not in dumps(synthesis)
     assert result["analysis"]["uncertainties"] == [uncertainty]
-    assert result["interpretation"] == {"hypotheses": [hypothesis], "recommendations": [recommendation]}
+    assert result["interpretation"] == {"hypotheses": [{**hypothesis, "fact_checks": []}],
+                                        "recommendations": [recommendation]}
+    assert result["decision_validation"] == {"model_text_status": "inconclusive",
+                                             "hypotheses": [{"basis_status": "inconclusive", "checks": []}],
+                                             "recommendations": [{"basis_status": "not_supported", "checks": [{
+                                                 "field": recommendation["fact_checks"][0]["field"], "status": "not_supported",
+                                                 "reason": "missing_fact_citation", "evidence_call_ids": ["call-1", "call-3"],
+                                                 "observed": None,
+                                             }]}]}
     assert [item["call_id"] for item in result["facts"]["evidence"]] == ["call-1", "call-3"]
 
 
@@ -399,8 +410,24 @@ def test_synthesis_proposals_require_unique_cited_original_evidence(database, mo
     })))
     status, result, _ = _synthesis_run(database, exchange, monkeypatch, capsys, "--collection-rounds", "1")
     assert status == 1 and result["stop_reason"] == "invalid_final" and result["analysis"] is None
-    assert "interpretation" not in result and result["facts"]["evidence"][0]["call_id"] == "call-1"
+    assert "decision_validation" not in result and "interpretation" not in result
+    assert result["facts"]["evidence"][0]["call_id"] == "call-1"
     assert result["counters"]["tools_reused"] == 1
+
+
+@pytest.mark.parametrize("checks", [
+    [{"field": "listing.contact_rate", "expected": None}],
+    [{"field": "listing.contact_rate", "expected": float("nan")}],
+    [{"field": "listing.contact_rate", "expected": 0}] * 2,
+])
+def test_synthesis_rejects_malformed_fact_checks_without_losing_facts(database, monkeypatch, capsys, checks):
+    exchange = Exchange(completion(calls=[tool("get_listing_metrics")]), completion(dumps({
+        "summary": "Fixture premise.", "evidence_call_ids": ["call-1"], "uncertainties": [], "recommendations": [],
+        "hypotheses": [{"statement": "Check contact rate.", "evidence_call_ids": ["call-1"], "fact_checks": checks}],
+    })))
+    status, result, _ = _synthesis_run(database, exchange, monkeypatch, capsys, "--collection-rounds", "1")
+    assert status == 1 and result["stop_reason"] == "invalid_final"
+    assert "decision_validation" not in result and result["facts"]["evidence"][0]["call_id"] == "call-1"
 
 
 @pytest.mark.parametrize("listing_has_coverage", [True, False], ids=["jacket-regression", "cavaquinho-regression"])
@@ -429,11 +456,47 @@ def test_cli_facts_come_from_scoped_reads_even_when_model_text_distorts_them(
     calls = [tool(name) for name in ("get_listing_metrics", "get_seller_metrics", "get_category_metrics",
                                      "get_market_comparison", "get_listing", "get_conversations")]
     misleading = "The seller rate is higher, the listing has a 91% contact rate, the SLA was met, and there were no sales."
-    reply = completion(dumps({"summary": misleading, "evidence_call_ids": ["call-1", "call-2"], "uncertainties": []}))
+
+    def proposal(statement, references, **premises):
+        return {"statement": statement, "evidence_call_ids": references,
+                "fact_checks": [{"field": field, "expected": value} for field, value in premises.items()]}
+
+    causal = "The late reply caused the listing's conversion problem."
+    hypotheses = [
+        proposal("The listing has worse conversion than the seller.", ["call-1", "call-2"], **{
+            "comparison.seller.listing_contact_rate_vs_reference": "lower", "listing.contact_rate": 0.91,
+        }),
+        proposal("Use the seller's metrics as this listing's rate.", ["call-2"], **{"listing.contact_rate": 0.004}),
+        proposal(causal, ["call-1"], **{"listing.sla.late": 1}),
+    ]
+    recommendations = [
+        proposal("Focus elsewhere because the listing met the response SLA.", ["call-1"], **{"listing.sla.status": "no_breaches"}),
+        proposal("Act on zero sales throughout the window.", ["call-1"], **{
+            "listing.sales.observed": 0, "listing.sales.coverage": "complete",
+        }),
+        proposal("Lower price to match a cheaper benchmark.", ["call-4"], **{
+            "comparable_price_sample.listing_price_vs_median": "higher",
+        }),
+    ]
+    reply = completion(dumps({"summary": misleading, "evidence_call_ids": ["call-1", "call-2", "call-4"],
+                              "uncertainties": [], "hypotheses": hypotheses, "recommendations": recommendations}))
     status, result, _ = _synthesis_run(database, Exchange(completion(calls=calls), reply), monkeypatch, capsys,
                                       "--response-hours", "1", "--collection-rounds", "1")
 
     facts = result["facts"]
+    validation = result["decision_validation"]
+    assert result["counters"]["llm_calls"] == 2 and result["counters"]["tools_executed"] == 6
+    assert validation["model_text_status"] == "inconclusive" and causal not in dumps(facts)
+    comparison, wrong_entity, late_reply = validation["hypotheses"]
+    assert comparison["checks"][0]["evidence_call_ids"] == ["call-1", "call-2"]
+    assert wrong_entity["basis_status"] == "not_supported"
+    assert wrong_entity["checks"][0]["reason"] == "missing_fact_citation"
+    assert wrong_entity["checks"][0]["evidence_call_ids"] == ["call-1"]
+    assert late_reply["basis_status"] == "supported" and late_reply["checks"][0]["observed"] == 1
+    sla, sales, price = validation["recommendations"]
+    assert sla["basis_status"] == "not_supported" and sla["checks"][0]["observed"] == "breaches_observed"
+    assert sales["basis_status"] == "not_supported" and sales["checks"][1]["reason"] == "contradicts_fact"
+    assert price["basis_status"] == "inconclusive" and price["checks"][0]["reason"] == "value_unavailable"
     records = {entry["call_id"]: entry["payload"] for entry in facts["evidence"]}
     listing, seller, cohorts = (records[call_id] for call_id in ("call-1", "call-2", "call-3"))
     assert result["analysis"]["summary"] == misleading and misleading not in dumps(facts)
@@ -449,11 +512,16 @@ def test_cli_facts_come_from_scoped_reads_even_when_model_text_distorts_them(
     assert seller_comparison["evidence_call_ids"] == ["call-1", "call-2"]
     if listing_has_coverage:
         assert status == 0 and result["stop_reason"] == "completed"
+        assert comparison["basis_status"] == "not_supported" and comparison["checks"][0]["observed"] == "higher"
+        assert comparison["checks"][1]["reason"] == "contradicts_fact" and comparison["checks"][1]["observed"] == 1 / 200
+        assert sales["checks"][0]["status"] == "supported" and sales["checks"][0]["observed"] == 0
         assert listing["contact_rate"] == 1 / 200 and seller["contact_rate"] == 2 / 500
         assert seller_comparison["listing_contact_rate_vs_reference"] == "higher"
         assert listing["sales"] == {"observed": 0, "covered_days": 1, "expected_days": 2, "coverage": "partial"}
     else:
         assert status == 1 and result["stop_reason"] == "insufficient_evidence"
+        assert comparison["basis_status"] == "inconclusive" and comparison["checks"][1]["reason"] == "value_unavailable"
+        assert sales["checks"][0]["status"] == "inconclusive" and sales["checks"][0]["observed"] is None
         assert listing["contact_rate"] is listing["sales"]["observed"] is None and seller["contact_rate"] == 1 / 300
         assert listing["contact_rate_undefined_reason"] == listing["sales"]["coverage"] == "no_coverage"
         assert seller_comparison["listing_contact_rate_vs_reference"] == "unavailable"

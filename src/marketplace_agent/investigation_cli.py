@@ -196,6 +196,8 @@ def run_investigation(args: argparse.Namespace) -> int:
     payload = asdict(result)
     if result.interpretation is None:
         del payload["interpretation"]
+    if result.decision_validation is None:
+        del payload["decision_validation"]
     if diagnostics is not None:
         payload["ollama_limit_diagnostics"] = diagnostics.report(result.run_id)
     if args.provider == "ollama":
