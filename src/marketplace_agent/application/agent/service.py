@@ -3,7 +3,7 @@
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import asdict, fields, replace
-from datetime import timedelta
+from datetime import UTC, date, datetime, timedelta
 from functools import partial
 from json import loads
 from math import isfinite
@@ -36,6 +36,7 @@ from marketplace_agent.application.tools.history import HISTORY_GUIDANCE, HISTOR
 from marketplace_agent.application.tools.marketplace import (
     PreparedTool, ToolExecutor, ToolRegistry, actionable_validation_feedback, error_result, json_size, json_text,
 )
+from marketplace_agent.domain.follow_up import FOLLOW_UP_REASON_MAX_LENGTH, FollowUpRequest
 from marketplace_agent.domain.human_review import HumanReviewRequest, REVIEW_REASON_MAX_LENGTH
 from marketplace_agent.domain.marketplace import HISTORY_DAYS
 from marketplace_agent.domain.metrics import utc_midnight
@@ -97,6 +98,12 @@ _REVIEW_INSTRUCTION = (
     "evidence_call_ids drawn from the final current citations. Use [] when none support the reason. "
     "For example, request review for an unresolved discrepancy or a consequential data gap. "
     "Omit review_request or use null when review would add no value. A request records pending work for a human."
+)
+_FOLLOW_UP_INSTRUCTION = (
+    "Optionally propose a future investigation of this listing in follow_up_request with a concrete reason "
+    "(1–300 characters), evidence_call_ids from the final current citations ([] for an uncited gap), and "
+    "due_date in UTC calendar format YYYY-MM-DD, strictly after follow_up_after in the supplied scope. "
+    "Omit follow_up_request or use null when another investigation would add no value."
 )
 
 
@@ -328,6 +335,9 @@ class InvestigationService:
             tuple(run.events), error_code, provider_error.retryable if provider_error else None, retry_after,
             facts=facts, interpretation=interpretation if analysis is not None else None, decision_validation=validation,
             review_request=run.review_request if reason in (StopReason.COMPLETED, StopReason.INSUFFICIENT_EVIDENCE) else None,
+            follow_up_request=(
+                run.follow_up_request if reason in (StopReason.COMPLETED, StopReason.INSUFFICIENT_EVIDENCE) else None
+            ),
         )
         if self._store is not None and run.scope is not None:
             self._store.save(InvestigationRecord(
@@ -361,8 +371,9 @@ class _Run:
         self.system_instruction = system_instruction
         self.validation_feedback = validation_feedback
         self.scope: InvestigationScope | None = None
-        self.review_enabled = False
+        self.actions_enabled = False
         self.review_request: HumanReviewRequest | None = None
+        self.follow_up_request: FollowUpRequest | None = None
         self.dataset_fingerprint: str
         self.executor: ToolExecutor
 
@@ -406,7 +417,7 @@ class _Run:
         scope = InvestigationScope(listing, window, reference - timedelta(days=HISTORY_DAYS),
                                    self.request.response_hours, self.request.minimum_sample)
         self.scope = scope
-        self.review_enabled = store is not None
+        self.actions_enabled = store is not None
         history = (partial(read_history, store, receipt.fingerprint, scope, self.check_deadline)
                    if store is not None and self.registry.allows(HISTORY_TOOL) else None)
         self.executor = ToolExecutor(self.reader, scope, self.registry, self.check_deadline, history=history)
@@ -419,6 +430,8 @@ class _Run:
             "history_start": scope.history_start.isoformat(),
             "response_sla_hours": scope.response_hours, "minimum_sample": scope.minimum_sample,
         }
+        if self.actions_enabled:
+            context["follow_up_after"] = max(datetime.now(UTC).date(), window.as_of.date()).isoformat()
         if history is not None and store is not None:
             self.check_deadline()
             try:
@@ -432,8 +445,8 @@ class _Run:
         if collection_rounds is not None:
             instruction = (f"{_COLLECTION_INSTRUCTION} {AUTHORIZED_SCOPE_INSTRUCTION} "
                            f"Collection rounds remaining, including this round: {collection_rounds}.")
-        elif self.review_enabled:
-            instruction = f"{instruction} {_REVIEW_INSTRUCTION}"
+        elif self.actions_enabled:
+            instruction = f"{instruction} {_REVIEW_INSTRUCTION} {_FOLLOW_UP_INSTRUCTION}"
         initial = LlmRequest(messages=(LlmMessage("user", json_text(context)),),
                              system_instruction=instruction, tools=self.registry.definitions)
         if collection_rounds is None and self._initial_bytes(initial) > self.budget.context_bytes:
@@ -559,8 +572,8 @@ class _Run:
         context = {"scope": loads(initial.messages[0].text), **facts, "checkable_fields": checkable_fields(facts),
                    "collection_found_new_evidence": found_evidence}
         instruction = _SYNTHESIS_INSTRUCTION
-        if self.review_enabled:
-            instruction = f"{instruction} {_REVIEW_INSTRUCTION}"
+        if self.actions_enabled:
+            instruction = f"{instruction} {_REVIEW_INSTRUCTION} {_FOLLOW_UP_INSTRUCTION}"
         for result in self.cache.values():
             if result.name == HISTORY_TOOL:
                 context["historical_context"] = result.payload
@@ -616,7 +629,8 @@ class _Run:
         return analysis, InvestigationInterpretation(hypotheses, recommendations)
 
     def _parse_final_analysis(self, value: JsonObject, allowed: set[str]) -> PreliminaryAnalysis:
-        review = value.pop("review_request", None) if self.review_enabled else None
+        review = value.pop("review_request", None) if self.actions_enabled else None
+        follow_up = value.pop("follow_up_request", None) if self.actions_enabled else None
         analysis = _parse_analysis(value, allowed)
         if review is not None:
             if not isinstance(review, dict) or review.keys() != {"reason", "evidence_call_ids"}:
@@ -628,7 +642,28 @@ class _Run:
                 review["evidence_call_ids"], set(analysis.evidence_call_ids), "$.review_request.evidence_call_ids",
             )
             self.review_request = HumanReviewRequest(reason, references)
+        if follow_up is not None:
+            self.follow_up_request = self._parse_follow_up(follow_up, set(analysis.evidence_call_ids))
         return analysis
+
+    def _parse_follow_up(self, proposal: JsonValue, cited: set[str]) -> FollowUpRequest:
+        if not isinstance(proposal, dict) or proposal.keys() != {"reason", "evidence_call_ids", "due_date"}:
+            raise _InvalidFinal("invalid_follow_up_request", "$.follow_up_request")
+        reason = proposal["reason"]
+        if not _valid_text(reason, FOLLOW_UP_REASON_MAX_LENGTH):
+            raise _InvalidFinal("invalid_follow_up_reason", "$.follow_up_request.reason")
+        references = _parse_references(proposal["evidence_call_ids"], cited, "$.follow_up_request.evidence_call_ids")
+        due_date = proposal["due_date"]
+        if not isinstance(due_date, str):
+            raise _InvalidFinal("invalid_follow_up_date", "$.follow_up_request.due_date")
+        try:
+            follow_up = FollowUpRequest(reason, references, due_date)
+        except ValueError:
+            raise _InvalidFinal("invalid_follow_up_date", "$.follow_up_request.due_date") from None
+        assert self.scope is not None
+        if date.fromisoformat(follow_up.due_date) <= max(datetime.now(UTC).date(), self.scope.window.as_of.date()):
+            raise _InvalidFinal("follow_up_date_not_future", "$.follow_up_request.due_date")
+        return follow_up
 
     def _generate(self, provider: LlmProvider, request: LlmRequest) -> LlmResponse:
         started = self.elapsed_ms()

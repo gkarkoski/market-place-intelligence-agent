@@ -3,7 +3,7 @@
 from collections import deque
 from copy import deepcopy
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from json import dumps, loads
 from pathlib import Path
 
@@ -11,7 +11,7 @@ import pytest
 
 from marketplace_agent.application.agent.contracts import (
     DEDICATED_SYNTHESIS_SCHEMA, PRELIMINARY_ANALYSIS_SCHEMA, InvestigationBudget, InvestigationRequest, StopReason,
-    with_review_request,
+    with_follow_up_request, with_review_request,
 )
 from marketplace_agent.application.agent.service import (
     AUTHORIZED_SCOPE_INSTRUCTION, BASE_INVESTIGATION_INSTRUCTION, InvestigationService,
@@ -279,7 +279,8 @@ def test_first_sufficient_batch_moves_to_fresh_synthesis_without_tools(database,
     assert any(tool["function"]["name"] == "get_previous_investigations" for tool in collect["tools"])
     assert "Batch independent, complementary reads" in collect["messages"][0]["content"]
     assert "Collection rounds remaining, including this round: 2." in collect["messages"][0]["content"]
-    assert "tools" not in synthesize and synthesize["format"] == with_review_request(DEDICATED_SYNTHESIS_SCHEMA)
+    assert "tools" not in synthesize
+    assert synthesize["format"] == with_follow_up_request(with_review_request(DEDICATED_SYNTHESIS_SCHEMA))
     assert len(synthesize["messages"]) == 2 and [m["role"] for m in synthesize["messages"]] == ["system", "user"]
     assert all(payload["truncate"] is payload["shift"] is False and payload["model"] == MODEL
                for payload in (collect, synthesize))
@@ -313,6 +314,32 @@ def test_dedicated_synthesis_can_request_review_for_insufficient_evidence(databa
     shown = loads(capsys.readouterr().out)
     assert shown["review"]["status"] == "pending" and shown["investigation"]["review_request"] == proposal
     assert shown["investigation"]["facts"] == result["facts"]
+
+
+def test_model_can_propose_follow_up_for_an_uncited_gap(database, monkeypatch, capsys):
+    due_date = max(datetime.now(UTC).date(), date(2026, 12, 1)) + timedelta(days=2)
+    proposal = {
+        "reason": "Investigate again after missing coverage can be verified.",
+        "evidence_call_ids": [],
+        "due_date": due_date.isoformat(),
+    }
+    response = completion(dumps({
+        "summary": "Current coverage is insufficient.",
+        "evidence_call_ids": [], "uncertainties": ["insufficient_evidence"], "follow_up_request": proposal,
+        "hypotheses": [], "recommendations": [],
+    }))
+    exchange = Exchange(completion("Stop collection."), response)
+    status, result, (collect, synthesis) = _synthesis_run(database, exchange, monkeypatch, capsys)
+    assert "follow_up_request" not in collect["messages"][0]["content"]
+    assert "follow_up_request" in synthesis["messages"][0]["content"] and "tools" not in synthesis
+    scope = loads(synthesis["messages"][-1]["content"])["scope"]
+    assert date.fromisoformat(scope["follow_up_after"]) == due_date - timedelta(days=2)
+    assert "follow_up_request" not in synthesis["format"]["required"]
+    assert status == 1 and result["stop_reason"] == "insufficient_evidence"
+    assert result["follow_up_request"] == proposal and result["evidence"] == []
+    assert main(["follow-up", "list", "--db", str(database), "--listing-id", "subject"]) == 0
+    task, = loads(capsys.readouterr().out)
+    assert task["status"] == "pending" and task["run_id"] == result["run_id"]
 
 
 @pytest.mark.parametrize("reference", ["get_seller_metrics", "get_category_metrics"])

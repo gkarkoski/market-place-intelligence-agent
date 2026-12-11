@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from json import dumps, loads
 
 import pytest
@@ -44,7 +44,7 @@ def dataset(tmp_path):
     return path
 
 
-def investigate(dataset, store=None, listing="a", failure=None, *, review_request=None):
+def investigate(dataset, store=None, listing="a", failure=None, *, review_request=None, follow_up_request=None):
     calls = LlmResponse(FinishReason.TOOL_CALLS, tool_calls=(
         ToolCall("metrics", "get_listing_metrics", {}), ToolCall("price", "get_market_comparison", {}),
         ToolCall("repeat", "get_listing_metrics", {}), ToolCall("listing", "get_listing", {}),
@@ -59,6 +59,8 @@ def investigate(dataset, store=None, listing="a", failure=None, *, review_reques
     }
     if review_request is not None:
         analysis["review_request"] = review_request
+    if follow_up_request is not None:
+        analysis["follow_up_request"] = follow_up_request
     synthesis = LlmResponse(FinishReason.STOP, text=dumps(analysis))
     scripts = iter(((calls,), (failure or synthesis,)))
     request = InvestigationRequest(listing, response_hours=24, minimum_sample=1, objective="Private fixture objective")
@@ -79,6 +81,7 @@ def test_restart_recovers_validated_snapshot_with_original_order_and_aliases(dat
     expected = loads(dumps(asdict(result)))
     del expected["trace"]
     del expected["review_request"]
+    del expected["follow_up_request"]
     assert {key: saved[key] for key in expected} == expected
     assert saved["evidence"][2]["original_call_id"] == "metrics"
     assert saved["evidence"][2]["excerpt"] is None
@@ -529,6 +532,7 @@ def test_legacy_history_migrates_and_keeps_original_replay_digest(dataset, tmp_p
     store = SQLiteInvestigationStore(path)
     prior = investigate(dataset, store)
     with connect(path, writable=True) as db:
+        db.execute("DROP TABLE follow_up_tasks")
         db.execute("DROP TABLE human_reviews")
         db.execute("PRAGMA user_version = 1")
     assert store.list_reviews(FINGERPRINT, "a") == ()
@@ -539,3 +543,140 @@ def test_legacy_history_migrates_and_keeps_original_replay_digest(dataset, tmp_p
     reviewed = investigate(dataset, store, review_request=_REVIEW)
     assert store.list_run_ids(FINGERPRINT, "a") == (reviewed.run_id, prior.run_id)
     assert store.get_review(FINGERPRINT, "a", reviewed.run_id)["status"] == "pending"
+
+
+@pytest.fixture
+def proposal():
+    due = max(datetime.now(UTC).date(), date(2026, 12, 1)) + timedelta(days=2)
+    return {"reason": "Reassess exposure after the next observation period.", "evidence_call_ids": ["metrics"],
+            "due_date": due.isoformat()}
+
+
+def test_follow_up_survives_restart_and_is_visible_through_scoped_cli(dataset, proposal, capsys):
+    path = dataset.with_name(dataset.name + ".investigations.sqlite3")
+    original = dataset.read_bytes()
+    args = ["follow-up", "list", "--db", str(dataset), "--listing-id"]
+    assert main([*args, "a"]) == 0
+    assert loads(capsys.readouterr().out) == [] and not path.exists()
+    store = SQLiteInvestigationStore(path)
+    result = investigate(dataset, store, review_request=_REVIEW, follow_up_request=proposal)
+    assert result.stop_reason is StopReason.COMPLETED
+    assert store.get_review(FINGERPRINT, "a", result.run_id)["status"] == "pending"
+    assert store.get(FINGERPRINT, "a", result.run_id)["follow_up_request"] == proposal
+    assert main([*args, "a"]) == 0
+    queued, = loads(capsys.readouterr().out)
+    assert queued["run_id"] == result.run_id and queued["status"] == "pending"
+    assert queued["due_at"] == proposal["due_date"] + "T00:00:00+00:00"
+    assert queued["evidence_call_ids"] == ["metrics"] and queued["reason"] == proposal["reason"]
+    assert queued["requested_at"] == store.get(FINGERPRINT, "a", result.run_id)["recorded_at"]
+    assert queued["duplicate_of_run_id"] is None
+    assert main([*args, "b"]) == 0 and loads(capsys.readouterr().out) == []
+    assert store.list_follow_ups("b" * 64, "a") == ()
+    assert dataset.read_bytes() == original
+
+
+def test_concurrent_follow_up_proposals_keep_one_task_and_audit_duplicate(dataset, tmp_path, proposal):
+    builder = SQLiteInvestigationStore(tmp_path / "proposals.sqlite3")
+    results = [investigate(dataset, builder, follow_up_request=proposal) for _ in range(2)]
+    path = tmp_path / "concurrent.sqlite3"
+    records = [InvestigationRecord(FINGERPRINT, 24, 1, result) for result in results]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(lambda record: SQLiteInvestigationStore(path).save(record), records)) == [True, True]
+    store = SQLiteInvestigationStore(path)
+    first, duplicate = store.list_follow_ups(FINGERPRINT, "a")
+    assert (first["status"], duplicate["status"]) == ("pending", "duplicate")
+    assert duplicate["duplicate_of_run_id"] == first["run_id"]
+    assert first["idempotency_key"] == duplicate["idempotency_key"]
+    assert store.save(records[0]) is False and store.save(records[1]) is False
+    with pytest.raises(InvestigationConflict):
+        store.save(replace(records[0], result=replace(results[0], follow_up_request=None)))
+    assert store.list_follow_ups(FINGERPRINT, "a") == (first, duplicate)
+
+    different_listing = investigate(dataset, store, listing="b", follow_up_request=proposal)
+    different_dataset = investigate(dataset, builder, follow_up_request=proposal)
+    store.save(InvestigationRecord("1" * 64, 24, 1, different_dataset))
+    for fingerprint, listing, result in ((FINGERPRINT, "b", different_listing), ("1" * 64, "a", different_dataset)):
+        task, = store.list_follow_ups(fingerprint, listing)
+        assert task["run_id"] == result.run_id and task["status"] == "pending"
+        assert task["idempotency_key"] != first["idempotency_key"]
+    next_day = (date.fromisoformat(proposal["due_date"]) + timedelta(days=1)).isoformat()
+    later = investigate(dataset, store, follow_up_request={**proposal, "due_date": next_day})
+    latest_task = store.list_follow_ups(FINGERPRINT, "a")[-1]
+    assert latest_task["run_id"] == later.run_id and latest_task["status"] == "pending"
+    assert latest_task["idempotency_key"] != first["idempotency_key"]
+    with connect(path) as db:
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+@pytest.mark.parametrize(("field", "value", "code"), [
+    ("due_date", "2026-02-30", "invalid_follow_up_date"),
+    ("due_date", "2099-12-01T00:00:00Z", "invalid_follow_up_date"),
+    ("due_date", "20991201", "invalid_follow_up_date"),
+    ("due_date", "today", "follow_up_date_not_future"),
+    ("due_date", "2026-11-30", "follow_up_date_not_future"),
+    ("reason", "", "invalid_follow_up_reason"),
+    ("evidence_call_ids", ["metrics", "metrics"], "duplicate_evidence_reference"),
+    ("evidence_call_ids", ["other-run"], "invalid_evidence_reference"),
+    ("evidence_call_ids", ["listing"], "invalid_evidence_reference"),
+    ("listing_id", "b", "invalid_follow_up_request"),
+    ("status", "running", "invalid_follow_up_request"),
+])
+def test_invalid_follow_up_is_rejected_before_persistence(dataset, tmp_path, proposal, field, value, code):
+    store = SQLiteInvestigationStore(tmp_path / "history.sqlite3")
+    value = datetime.now(UTC).date().isoformat() if value == "today" else value
+    result = investigate(dataset, store, follow_up_request={**proposal, field: value})
+    assert result.stop_reason is StopReason.INVALID_FINAL and result.follow_up_request is None
+    assert store.list_follow_ups(FINGERPRINT, "a") == ()
+    event, = (event for event in result.trace if event.code == code)
+    assert event.field_path.startswith("$.follow_up_request")
+
+
+def test_follow_up_storage_failure_rolls_back_source_and_review(dataset, tmp_path, proposal):
+    path = tmp_path / "history.sqlite3"
+    store = SQLiteInvestigationStore(path)
+    original = investigate(dataset, store)
+    with connect(path, writable=True) as db:
+        db.execute("""CREATE TRIGGER fail_follow_up BEFORE INSERT ON follow_up_tasks
+                      BEGIN SELECT RAISE(ABORT, 'fixture failure'); END""")
+    with pytest.raises(InvestigationStorageError):
+        investigate(dataset, store, review_request=_REVIEW, follow_up_request=proposal)
+    assert store.list_run_ids(FINGERPRINT, "a") == (original.run_id,)
+    assert store.list_reviews(FINGERPRINT, "a") == store.list_follow_ups(FINGERPRINT, "a") == ()
+
+
+def test_due_follow_up_allows_identical_replay_and_rejects_new_stale_proposal(dataset, tmp_path, proposal, monkeypatch):
+    store = SQLiteInvestigationStore(tmp_path / "history.sqlite3")
+    saved = investigate(dataset, store, follow_up_request=proposal)
+    unsaved = investigate(dataset, SQLiteInvestigationStore(tmp_path / "other.sqlite3"), follow_up_request=proposal)
+    before = store.list_follow_ups(FINGERPRINT, "a")
+
+    class AfterDueDate(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(proposal["due_date"]).replace(tzinfo=tz) + timedelta(days=1)
+
+    monkeypatch.setattr("marketplace_agent.infrastructure.persistence.investigations.datetime", AfterDueDate)
+    assert store.save(InvestigationRecord(FINGERPRINT, 24, 1, saved)) is False
+    with pytest.raises(InvestigationStorageError, match="Follow-up date"):
+        store.save(InvestigationRecord(FINGERPRINT, 24, 1, unsaved))
+    assert store.list_run_ids(FINGERPRINT, "a") == (saved.run_id,)
+    assert store.list_follow_ups(FINGERPRINT, "a") == before
+
+
+def test_schema_v2_review_replays_after_follow_up_migration(dataset, tmp_path, proposal):
+    path = tmp_path / "legacy.sqlite3"
+    store = SQLiteInvestigationStore(path)
+    prior = investigate(dataset, store, review_request=_REVIEW)
+    before = store.get_review(FINGERPRINT, "a", prior.run_id)
+    with connect(path, writable=True) as db:
+        db.execute("DROP TABLE follow_up_tasks")
+        db.execute("PRAGMA user_version = 2")
+    assert store.list_follow_ups(FINGERPRINT, "a") == ()
+    with connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert store.save(InvestigationRecord(FINGERPRINT, 24, 1, prior)) is False
+    assert store.get_review(FINGERPRINT, "a", prior.run_id) == before
+    investigate(dataset, store, follow_up_request=proposal)
+    assert len(store.list_follow_ups(FINGERPRINT, "a")) == 1
+    with connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3

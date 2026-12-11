@@ -12,7 +12,7 @@ from time import perf_counter
 
 from marketplace_agent.application.agent.contracts import (
     DEDICATED_SYNTHESIS_SCHEMA, INTEGER_BUDGET_LIMITS, MAX_INVESTIGATION_SECONDS, PRELIMINARY_ANALYSIS_SCHEMA, TIME_BUDGET_FIELDS,
-    InvalidInvestigationBudget, InvestigationBudget, InvestigationRequest, StopReason, with_review_request,
+    InvalidInvestigationBudget, InvestigationBudget, InvestigationRequest, StopReason, with_follow_up_request, with_review_request,
 )
 from marketplace_agent.application.agent.service import MAX_COLLECTION_ROUNDS, InvestigationService
 from marketplace_agent.application.interfaces.investigation_store import InvestigationStorageError
@@ -115,12 +115,11 @@ def _factory(args: argparse.Namespace, diagnostics: OllamaLimitDiagnostics | Non
     if args.provider == "gemini" and args.live and args.model in _APPROVED_GEMINI_MODELS:
         return lambda: _make_live_provider(args.model)
     if args.provider == "ollama" and args.live and args.model in APPROVED_OLLAMA_MODELS:
+        schema = DEDICATED_SYNTHESIS_SCHEMA if args.collection_rounds is not None else PRELIMINARY_ANALYSIS_SCHEMA
         return lambda: OllamaProvider(
             args.model, base_url=load_ollama_url(args.ollama_url), context_tokens=args.ollama_context_tokens,
             think=args.ollama_think, temperature=args.ollama_temperature,
-            final_schema=with_review_request(
-                DEDICATED_SYNTHESIS_SCHEMA if args.collection_rounds is not None else PRELIMINARY_ANALYSIS_SCHEMA,
-            ),
+            final_schema=with_follow_up_request(with_review_request(schema)),
             on_limited_response=diagnostics.observe if diagnostics else None,
         )
     raise ValueError("Live investigation requires --live, an explicit --provider and an approved --model.")
@@ -209,6 +208,8 @@ def run_investigation(args: argparse.Namespace) -> int:
         del payload["decision_validation"]
     if result.review_request is None:
         del payload["review_request"]
+    if result.follow_up_request is None:
+        del payload["follow_up_request"]
     if diagnostics is not None:
         payload["ollama_limit_diagnostics"] = diagnostics.report(result.run_id)
     if args.provider == "ollama":

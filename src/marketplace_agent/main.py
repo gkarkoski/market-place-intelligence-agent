@@ -12,6 +12,7 @@ from marketplace_agent.application.interfaces.llm import CapabilityCheck, Provid
 from marketplace_agent.config import (
     DEFAULT_OLLAMA_CONTEXT_TOKENS, DEFAULT_OLLAMA_TEMPERATURE, PREFERRED_OLLAMA_MODEL, ProviderSelection,
 )
+from marketplace_agent.follow_up_cli import add_follow_up_command, run_follow_up
 from marketplace_agent.investigation_cli import _numeric_option, add_investigation_command, add_ollama_options, run_investigation
 from marketplace_agent.marketplace_cli import add_marketplace_commands
 from marketplace_agent.provider_smoke import run_ollama_smoke, run_provider_smoke
@@ -93,6 +94,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     add_marketplace_commands(subparsers)
     add_investigation_command(subparsers)
     add_review_command(subparsers)
+    add_follow_up_command(subparsers)
     args = parser.parse_args(argv)
     if args.command is None:
         parser.print_help()
@@ -101,6 +103,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_investigation(args)
     if args.command == "review":
         return run_review(args)
+    if args.command == "follow-up":
+        return run_follow_up(args)
 
     if hasattr(args, "marketplace_handler"):
         try:

@@ -4,7 +4,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from hashlib import sha256
 from json import dumps, loads
 from pathlib import Path
@@ -13,6 +13,7 @@ from marketplace_agent.application.interfaces.investigation_store import (
     InvestigationConflict, InvestigationRecord, InvestigationStorageError,
 )
 from marketplace_agent.application.interfaces.llm import JsonObject
+from marketplace_agent.domain.follow_up import FollowUpRequest
 from marketplace_agent.domain.human_review import ReviewResolution
 from marketplace_agent.infrastructure.persistence.sqlite import connect, write_transaction
 
@@ -74,6 +75,23 @@ _MIGRATIONS = ((
                AND (disposition IS NULL) = (note IS NULL)
                AND (disposition IS NULL) = (resolved_at IS NULL))
     )""",
+), (
+    """CREATE TABLE follow_up_tasks (
+        run_id TEXT NOT NULL PRIMARY KEY REFERENCES investigations(run_id),
+        idempotency_key TEXT NOT NULL,
+        reason TEXT NOT NULL CHECK (length(trim(reason)) BETWEEN 1 AND 300),
+        evidence_call_ids TEXT NOT NULL CHECK (json_valid(evidence_call_ids) AND json_type(evidence_call_ids) = 'array'),
+        due_at TEXT NOT NULL,
+        requested_at TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'duplicate')),
+        duplicate_of_run_id TEXT,
+        UNIQUE (run_id, idempotency_key),
+        FOREIGN KEY (duplicate_of_run_id, idempotency_key) REFERENCES follow_up_tasks(run_id, idempotency_key),
+        CHECK ((status = 'duplicate') = (duplicate_of_run_id IS NOT NULL)),
+        CHECK (run_id <> duplicate_of_run_id)
+    )""",
+    """CREATE UNIQUE INDEX follow_up_unique_task ON follow_up_tasks(idempotency_key)
+       WHERE duplicate_of_run_id IS NULL""",
 ))
 
 _REVIEW_SELECT = """SELECT h.*, e.dataset_fingerprint, e.listing_id, e.stop_reason,
@@ -111,10 +129,35 @@ def _optional_json(value: object) -> str | None:
     return None if value is None else _json(value)
 
 
-def _review_row(row: sqlite3.Row) -> JsonObject:
+def _action_row(row: sqlite3.Row) -> JsonObject:
     result = dict(row)
     result["evidence_call_ids"] = loads(result["evidence_call_ids"])
     return result
+
+
+def _insert_follow_up(
+    connection: sqlite3.Connection, record: InvestigationRecord, proposal: FollowUpRequest, recorded_at: str,
+) -> None:
+    result = record.result
+    window = result.facts.get("window")
+    cutoff = window.get("as_of") if isinstance(window, dict) else None
+    if (not isinstance(cutoff, str)
+            or date.fromisoformat(proposal.due_date) <= max(datetime.fromisoformat(recorded_at).date(),
+                                                          datetime.fromisoformat(cutoff).date())):
+        raise InvestigationStorageError("Follow-up date must be after the current UTC date and source cutoff.")
+    due_at = f"{proposal.due_date}T00:00:00+00:00"
+    key = sha256(_json((record.dataset_fingerprint, result.listing_id, due_at)).encode("utf-8")).hexdigest()
+    existing = connection.execute(
+        "SELECT run_id FROM follow_up_tasks WHERE idempotency_key = ? AND duplicate_of_run_id IS NULL", (key,),
+    ).fetchone()
+    duplicate_of = existing["run_id"] if existing is not None else None
+    connection.execute(
+        """INSERT INTO follow_up_tasks (
+               run_id, idempotency_key, reason, evidence_call_ids, due_at, requested_at, status, duplicate_of_run_id
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (result.run_id, key, proposal.reason, _json(proposal.evidence_call_ids), due_at, recorded_at,
+         "pending" if duplicate_of is None else "duplicate", duplicate_of),
+    )
 
 
 def _load(connection: sqlite3.Connection, fingerprint: str, listing_id: str, run_id: str) -> JsonObject | None:
@@ -142,12 +185,20 @@ def _load(connection: sqlite3.Connection, fingerprint: str, listing_id: str, run
         {**item, "excerpt": loads(item["excerpt"]) if item["excerpt"] is not None else None}
         for item in evidence
     ]
-    if connection.execute("PRAGMA user_version").fetchone()[0] >= 2:
+    version = connection.execute("PRAGMA user_version").fetchone()[0]
+    if version >= 2:
         review = connection.execute(
             "SELECT reason, evidence_call_ids FROM human_reviews WHERE run_id = ?", (run_id,),
         ).fetchone()
         if review is not None:
-            result["review_request"] = _review_row(review)
+            result["review_request"] = _action_row(review)
+    if version >= 3:
+        follow_up = connection.execute(
+            "SELECT reason, evidence_call_ids, substr(due_at, 1, 10) AS due_date FROM follow_up_tasks WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        if follow_up is not None:
+            result["follow_up_request"] = _action_row(follow_up)
     return result
 
 
@@ -182,6 +233,14 @@ class SQLiteInvestigationStore:
               or not set(review.evidence_call_ids).issubset(result.analysis.evidence_call_ids)
               or not set(review.evidence_call_ids).issubset(ref.call_id for ref in result.evidence)):
             raise InvestigationStorageError("Invalid review proposal for this investigation.")
+        follow_up = result.follow_up_request
+        if follow_up is None:
+            del data["follow_up_request"]  # Preserve replay idempotency for records created before schema v3.
+        elif (result.analysis is None
+              or result.stop_reason not in ("completed", "insufficient_evidence")
+              or not set(follow_up.evidence_call_ids).issubset(result.analysis.evidence_call_ids)
+              or not set(follow_up.evidence_call_ids).issubset(ref.call_id for ref in result.evidence)):
+            raise InvestigationStorageError("Invalid follow-up proposal for this investigation.")
         data.update(dataset_fingerprint=record.dataset_fingerprint, response_hours=record.response_hours,
                     minimum_sample=record.minimum_sample)
         digest = sha256(_json(data).encode("utf-8")).hexdigest()
@@ -223,6 +282,8 @@ class SQLiteInvestigationStore:
                        VALUES (?, ?, ?, ?)""",
                     (result.run_id, review.reason, _json(review.evidence_call_ids), recorded_at),
                 )
+            if follow_up is not None:
+                _insert_follow_up(connection, record, follow_up, recorded_at)
         return True
 
     def get(self, dataset_fingerprint: str, listing_id: str, run_id: str) -> JsonObject | None:
@@ -255,8 +316,22 @@ class SQLiteInvestigationStore:
         with self._open() as connection:
             if connection.execute("PRAGMA user_version").fetchone()[0] < 2:
                 return ()
-            return tuple(_review_row(row) for row in connection.execute(
+            return tuple(_action_row(row) for row in connection.execute(
                 _REVIEW_SELECT + " ORDER BY e.sequence DESC", (fingerprint, listing_id),
+            ))
+
+    def list_follow_ups(self, fingerprint: str, listing_id: str) -> tuple[JsonObject, ...]:
+        if not self._path.exists():
+            return ()
+        with self._open() as connection:
+            if connection.execute("PRAGMA user_version").fetchone()[0] < 3:
+                return ()
+            return tuple(_action_row(row) for row in connection.execute(
+                """SELECT f.*, e.dataset_fingerprint, e.listing_id
+                   FROM executions e JOIN follow_up_tasks f USING (run_id)
+                   WHERE e.dataset_fingerprint = ? AND e.listing_id = ?
+                   ORDER BY f.due_at, e.sequence""",
+                (fingerprint, listing_id),
             ))
 
     def get_review(self, fingerprint: str, listing_id: str, run_id: str) -> JsonObject | None:
@@ -266,7 +341,7 @@ class SQLiteInvestigationStore:
             if connection.execute("PRAGMA user_version").fetchone()[0] < 2:
                 return None
             row = connection.execute(_REVIEW_SELECT + " AND h.run_id = ?", (fingerprint, listing_id, run_id)).fetchone()
-            return _review_row(row) if row is not None else None
+            return _action_row(row) if row is not None else None
 
     def resolve_review(
         self, fingerprint: str, listing_id: str, run_id: str, resolution: ReviewResolution,
@@ -283,10 +358,10 @@ class SQLiteInvestigationStore:
             if row["disposition"] is not None:
                 if tuple(row[key] for key in ("disposition", "reviewer", "note")) != fields:
                     raise InvestigationConflict("Review already has a different resolution.")
-                return _review_row(row)
+                return _action_row(row)
             connection.execute(
                 """UPDATE human_reviews SET disposition = ?, reviewer = ?, note = ?, resolved_at = ?
                    WHERE run_id = ? AND disposition IS NULL""",
                 (*fields, datetime.now(UTC).isoformat(), run_id),
             )
-            return _review_row(connection.execute(query, scope).fetchone())
+            return _action_row(connection.execute(query, scope).fetchone())
