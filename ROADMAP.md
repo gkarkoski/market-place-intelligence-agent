@@ -47,7 +47,7 @@ The owner authorizes one phase at a time. Phases without a recorded status are p
 **Integrated validation:** the jacket completed with `matched_with_tolerance` for numeric premises. The cavaquinho preserved its synthesis and returned `insufficient_evidence`, with four malformed premises isolated and their affected proposals marked `not_supported`. [Evidence and semantic limitations](docs/phase-3-agent-loop.md#phase-4-integrated-validation)
 
 ## Phase 5 — Persistent memory and internal actions
-**Status:** in progress through Phase 5.3. The [local benchmarks](docs/phase-3-agent-loop.md#local-model-benchmarks-after-phase-4) informed the preference for `qwen3:8b`. Explicit selection remains mandatory, with `qwen2.5:7b` available as an alternative.
+**Status:** approved (completed). Integrated validation covered durable history, human review, autonomous follow-up proposals and deduplication. Offline tests validated scoped memory retrieval. Voluntary recall by the live model remains inconclusive, and generated prose still requires semantic review. The [local benchmarks](docs/phase-3-agent-loop.md#local-model-benchmarks-after-phase-4) informed the preference for `qwen3:8b`. Explicit selection remains mandatory, with `qwen2.5:7b` available as an alternative.
 
 **Deliverables:** store executions, evidence, investigations, recommendations and human review records; retrieve previous investigations; persist approved follow-up proposals as tasks with a due time and an idempotency key; transactional idempotent writes. CLI review listing and history retrieval.
 **Acceptance:** restart retains history; duplicate execution/task does not duplicate business effects; invalid proposals rejected; history scoped to listing; no vector database unless separately approved. Explain working state versus persistent memory.
@@ -77,6 +77,12 @@ The owner authorizes one phase at a time. Phases without a recorded status are p
 **Scope:** durable internal review requests and one auditable manual disposition per run.
 
 **Verification:** 414 offline tests passed and 11 opt-in loopback tests were skipped. Two live Ollama runs generated two autonomous review requests and 18 supported premises. The Cavaquinho request was resolved manually and the Jaqueta request remained pending. The identical resolution replay was byte-for-byte equal and the operator reported that the conflicting replay was rejected. Schema v2 retained eight investigations and 22 evidence records with zero foreign key violations. [Integrated validation and limitations](docs/phase-3-agent-loop.md#phase-53-integrated-validation)
+
+### Phase 5.4 — Scheduled Follow-up
+
+**Status:** approved (completed). The agent can propose a future investigation of the same listing. The application validates the date and current citations, then commits an auditable pending task or duplicate record with the source investigation. The CLI provides scoped listing of follow-up records. [Follow-up contract](ARCHITECTURE.md#phase-54--scheduled-follow-up)
+
+**Verification:** Four live `qwen3:8b` runs produced three follow-up proposals. Two became pending tasks and one was linked to the original task as a duplicate. Schema v3 contained 12 investigations, 36 evidence records and five reviews, with SQLite integrity `ok` and zero foreign key violations. The two earlier reviews were preserved byte for byte. The last Cavaquinho result returned `invalid_final` because a review citation failed the existing validation rule. The three targeted offline tests passed, and the previous full suite passed 431 tests with 11 opt-in loopback tests skipped. [Integrated validation and limitations](docs/phase-3-agent-loop.md#phase-54-integrated-validation)
 
 ## Phase 6 — Proactive scheduler and worker (24/7 design)
 **Deliverables:** scheduler for periodic deterministic candidate scans and task creation without LLM calls; worker to consume the durable SQLite queue and process investigations and due follow-ups; atomic claims, leases, expiration, fencing, recovery, bounded retries and graceful shutdown; CLI scan and worker commands. Single worker initially.

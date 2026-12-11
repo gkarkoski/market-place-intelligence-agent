@@ -553,3 +553,22 @@ Two manual local Ollama runs with `qwen3:8b` reused the Phase 5.2 experimental h
 The operator resolved the Cavaquinho request through the CLI with a reviewer label and note explicitly marked as test data. The identical replay produced byte-for-byte equal JSON, including the original resolution timestamp. The operator reported that a replay with a different note was rejected. SQLite reported schema v2, eight investigations, 22 evidence records, `ok` integrity and zero foreign key violations.
 
 There were 18 supported structured premises. The Jaqueta synthesis still described a 3.36% contact rate as low without a contact-rate benchmark and generalized zero observed sales from partial sales coverage. The Cavaquinho correctly reported missing contact-rate coverage and four comparable listings against a minimum of five. Its description of improved seller responsiveness suggests a change over time that the current cohort comparison cannot establish. The autonomous review requests and the recorded disposition demonstrate the workflow. Assessing the prose and any causal claims still requires judgment.
+
+## Phase 5.4 integrated validation
+
+The procedure called for one Jaqueta 5 run and one Cavaquinho 5 run. SQLite contains two successive pairs. The remaining `jaqueta-5.json` and `cavaquinho-5.json` match the second pair by run ID. The first pair's terminal snapshots, evidence, reviews and follow-up records remain in SQLite, with no matching standalone JSON reports among the saved artifacts. All four persisted runs used Ollama with `qwen3:8b` and the November 3–December 1, 2026 window with a December 1 UTC cutoff. The saved JSONs confirm the requested provider settings for the second pair.
+
+| Sequence | Listing | Run ID | Outcome | Evidence records | Follow-up |
+|---:|---|---|---|---:|---|
+| 9 | Jaqueta | `2b4539c7849c4ceab8fa6d27ef6e99e2` | `completed` | 4 | `pending` |
+| 10 | Cavaquinho | `796ce018a82f4d1e8fcee77b12da04bc` | `insufficient_evidence` | 4 | `pending` |
+| 11 | Jaqueta | `abab98b0c6554350a34d6739e58fe7e2` | `completed` | 2 | `duplicate`, linked to sequence 9 |
+| 12 | Cavaquinho | `854d0e5374da4039b58fc160934ab7d8` | `invalid_final` | 4 | None persisted |
+
+The three autonomous proposals shared a due time of December 15, 2026 at 00:00 UTC. The two listings retained distinct pending tasks. The second Jaqueta proposal had a different reason and cited evidence but shared the first Jaqueta task's dataset, listing, due time and idempotency key. Its duplicate record preserved its own source and references. This demonstrates deduplication with real model output.
+
+The last Cavaquinho trace recorded `invalid_evidence_reference` at `$.review_request.evidence_call_ids[1]`. The human review validator requires each item to be a string in the final analysis's validated current citations. The trace identifies the failing field. It omits the rejected value, so it cannot distinguish a non-string value from a string outside that set. The investigation retained its four evidence records and facts. Final analysis, review and follow-up were absent. This behavior follows the existing Phase 5.3 validation rule before follow-up validation.
+
+The final database reported schema v3, 12 executions, 12 investigations, 36 evidence records and five human reviews. SQLite integrity was `ok` with zero foreign key violations. The before and after exports of the first two reviews were byte-for-byte identical and matched the database. Jaqueta 4 remained pending and Cavaquinho 4 retained its experimental rejection.
+
+The three targeted offline tests passed. The previous full offline suite passed 431 tests with 11 opt-in loopback tests skipped. The Jaqueta synthesis still called its contact rate low without a contact-rate benchmark in the second pair. The first Cavaquinho synthesis treated missing coverage as a possible explanation for weak buyer engagement. The collected facts recorded seven contacting buyers and an undefined contact rate. These observations leave causal and interpretive accuracy subject to review. The two archived traces contain zero memory requests. The first pair's counters and evidence records account for four marketplace reads per run. Autonomous recall by the live model remains inconclusive.

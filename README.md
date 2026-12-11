@@ -181,6 +181,18 @@ To record your decision, run `review resolve` with the same listing and run IDs,
 
 Both live `qwen3:8b` runs chose to request review. I recorded an experimental disposition for the cavaquinho and left the jacket pending. Replaying the same decision returned a byte-for-byte identical response. [Phase 5.3 results and limitations](docs/phase-3-agent-loop.md#phase-53-integrated-validation)
 
+### Scheduled follow-ups
+
+The agent can propose a future investigation when a later check would help. The final result includes an optional `follow_up_request` with a reason, current evidence references when available and a future UTC calendar date. Accepted tasks become due at 00:00 UTC on that date.
+
+```cmd
+.\.venv\Scripts\python.exe -X utf8 -m marketplace_agent.main follow-up list --listing-id 038d4d5ec7475cf6979005a6438108d3
+```
+
+Use the same `--db` path as the investigation when working with a copied dataset. The output includes the source run ID, due time, idempotency key and status. Records marked `duplicate` point to the original task for the same dataset, listing and due date. The CLI provides inspection of the durable queue. [Follow-up contract](ARCHITECTURE.md#phase-54--scheduled-follow-up)
+
+I observed three proposals in four live `qwen3:8b` runs. Two became pending tasks, and the repeated jacket proposal was preserved as a duplicate linked to the original. The final cavaquinho run retained its evidence and reported `invalid_final` after rejecting a human review citation. These runs validated persistence and deduplication. I still review the generated prose against the deterministic facts, and voluntary live memory recall remains inconclusive. [Phase 5.4 results](docs/phase-3-agent-loop.md#phase-54-integrated-validation)
+
 ## Providers
 
 | Provider | Setup and use |

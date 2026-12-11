@@ -128,7 +128,7 @@ Ollama is an explicitly selected local REST adapter for Phase 3. Its defaults ar
 | get_previous_investigations | Read bounded historical context for the authorized listing and dataset, subject to the analysis cutoff |
 | save_investigation | Application-mediated validated write |
 | request_human_review | Optional structured review proposal. The application validates it and creates one pending request per investigation. |
-| schedule_follow_up | Application-mediated bounded scheduling |
+| schedule_follow_up | Optional proposal for a future investigation of the scoped listing. The application validates and deduplicates the task. |
 
 The final three capabilities use structured action proposals followed by deterministic policy enforcement. Each read tool declares its access scope. Reject out-of-scope listing requests, invalid dates, arbitrary SQL, unregistered functions and excessive data requests. Aggregate permissions authorize only the stated summaries and sample sizes. No real seller contact, price change, deletion or external action.
 
@@ -171,13 +171,27 @@ The tool shares the existing call, time, result and context budgets. A third eli
 
 With a store configured, the final response can include an optional `review_request` with `reason` and `evidence_call_ids`. The model chooses whether human judgment would help, including for unresolved discrepancies and data gaps. Citations must come from the validated current analysis. An empty list is valid when a review concerns a gap with no supporting citation. The final validator rejects review objects with unknown fields, blank or oversized reasons, and invalid or duplicate references. A request can be accepted with either `completed` or `insufficient_evidence`, following successful synthesis and validation.
 
+An invalid action citation causes `invalid_final`. The collected facts and evidence remain in the durable record. Final analysis and proposed actions require a valid final response.
+
 The application commits the pending request in the same transaction as its source investigation, using the run ID as a unique key and foreign key. The request keeps its original reason, evidence references and UTC timestamp. Replaying the same investigation preserves its request and any human disposition. The history database migrates to schema v2 on write. Existing v1 history is readable before migration.
 
 Local operators use `review list`, `review show` and `review resolve`. The CLI derives the dataset fingerprint from the selected marketplace, and detail and resolution require the source listing and run IDs. A resolution records `approved` or `rejected`, an operator name, a note and the UTC resolution time. The first committed resolution is final. An identical replay returns the stored result and a conflicting replay gets an error. The recorded reviewer name is local operator attribution. A disposition records a human judgment for audit purposes.
 
-### Planned actions and scheduling
+### Phase 5.4 — Scheduled Follow-up
 
-Persist follow-ups in Phase 5 as tasks with a due time and a unique idempotency key. Phase 6 adds worker consumption, atomic claims with leases, expiration and recovery. Task lifecycle: pending -> running -> succeeded; transient failure -> pending with next due time; exhausted/permanent failure -> failed (reviewable). Track attempts and use claim token/fencing checks to prevent stale workers committing results. Persist result and terminal task state atomically where feasible. At-least-once execution is acceptable; duplicate business effects are not. No transaction should remain open during a model call.
+The final response can include an optional `follow_up_request` with `reason`, `evidence_call_ids` and `due_date`. The model chooses whether a future investigation would help. The reason must be nonblank and at most 300 characters. Citations must be unique and drawn from the validated current analysis. An uncited data gap can use an empty list. A request can be accepted after successful validation when the investigation ends as `completed` or `insufficient_evidence`.
+
+`due_date` is a calendar date in `YYYY-MM-DD` format and schedules a task from 00:00 UTC that day. It must be strictly later than both the current UTC date and the source analysis cutoff date. The model receives the later of those dates as `follow_up_after`. The store checks the date again when writing a new proposal.
+
+Schema v3 stores the proposal and source investigation in one transaction. The application derives the idempotency key from the dataset fingerprint, listing ID and UTC due time. One pending task is allowed per key. A duplicate proposal from a different run retains its reason and source for audit and references the original task with status `duplicate`. An identical replay of a saved run preserves the original task and timestamps. History from schema v1 and v2 stays readable before the write migration.
+
+`follow-up list --listing-id ID` reports scoped tasks and duplicate audit records in due-time order. The optional `--db` parameter selects the dataset and its corresponding history. Pending tasks are reserved for Phase 6 consumption.
+
+In the [integrated validation](docs/phase-3-agent-loop.md#phase-54-integrated-validation), independent runs proposed the same due date for the same listing and dataset. The second proposal retained its own reason and source, shared the original idempotency key and linked to the original pending task. A different listing with the same due date retained a distinct pending task.
+
+### Planned scheduler and worker
+
+Phase 6 adds worker consumption, atomic claims with leases, expiration and recovery. A task proceeds from pending to running to succeeded. A transient failure returns it to pending with the next due time. Exhausted attempts and permanent failures move it to a reviewable failed state. Track attempts and use claim token and fencing checks to prevent stale workers from committing results. Persist the result and terminal task state atomically where feasible. At-least-once delivery requires protection from duplicate business effects. Keep model calls outside SQLite write transactions.
 
 The scheduler periodically scans listings and creates deduplicated tasks using deterministic configurable rules (minimum sample, benchmark gap, cooldown). Candidate discovery makes no LLM calls. The worker consumes and processes queued investigations and due follow-ups. It polls with bounded idle delay, shuts down gracefully and retries transient errors with bounded exponential backoff and jitter. Respect quotas, backpressure and budget exhaustion. Start with a single worker; SQLite is not a distributed queue.
 
