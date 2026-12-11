@@ -12,7 +12,7 @@ from dotenv import dotenv_values
 
 from marketplace_agent.application.interfaces.llm import ProviderError, ProviderErrorCode, ProviderStage
 
-APPROVED_OLLAMA_MODELS = frozenset({"qwen2.5:7b", "qwen3:4b", "qwen3:8b"})
+APPROVED_OLLAMA_MODELS = frozenset({"qwen2.5:7b", "qwen3:4b", "qwen3:8b", "qwen3-vl:8b"})
 DEFAULT_OLLAMA_CONTEXT_TOKENS = 8192
 DEFAULT_OLLAMA_TEMPERATURE = 0.0
 MIN_OLLAMA_CONTEXT_TOKENS = 256
