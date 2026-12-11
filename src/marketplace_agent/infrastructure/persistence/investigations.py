@@ -180,11 +180,20 @@ class SQLiteInvestigationStore:
         with self._open() as connection:
             return _load(connection, dataset_fingerprint, listing_id, run_id)
 
-    def list_run_ids(self, dataset_fingerprint: str, listing_id: str) -> tuple[str, ...]:
+    def list_run_ids(
+        self, dataset_fingerprint: str, listing_id: str, *, limit: int | None = None, as_of: datetime | None = None,
+    ) -> tuple[str, ...]:
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise ValueError("History limit must be a positive integer.")
         if not self._path.exists():
             return ()
+        # MetricsWindow and saved facts use the same UTC ISO representation.
+        cutoff = as_of.astimezone(UTC).isoformat() if as_of is not None else None
         with self._open() as connection:
             return tuple(row[0] for row in connection.execute(
-                """SELECT run_id FROM executions WHERE dataset_fingerprint = ? AND listing_id = ?
-                   ORDER BY sequence DESC""", (dataset_fingerprint, listing_id),
+                """SELECT run_id FROM executions JOIN investigations USING (run_id)
+                   WHERE dataset_fingerprint = ? AND listing_id = ?
+                     AND (? IS NULL OR json_extract(facts, '$.window.as_of') <= ?)
+                   ORDER BY sequence DESC LIMIT ?""",
+                (dataset_fingerprint, listing_id, cutoff, cutoff, limit if limit is not None else -1),
             ))

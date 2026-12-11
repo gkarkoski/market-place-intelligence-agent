@@ -23,13 +23,16 @@ from marketplace_agent.application.agent.synthesis_facts import prepare_synthesi
 from marketplace_agent.application.interfaces.investigation_reads import (
     ConversationPosition, InvestigationReadError, InvestigationReader,
 )
-from marketplace_agent.application.interfaces.investigation_store import InvestigationRecord, InvestigationStore
+from marketplace_agent.application.interfaces.investigation_store import (
+    InvestigationRecord, InvestigationStorageError, InvestigationStore,
+)
 from marketplace_agent.application.interfaces.llm import (
     ContinuationRef, FinishReason, JsonObject, JsonValue, LlmMessage, LlmProvider, LlmRequest, LlmResponse, ProviderDiagnostic,
     ProviderError, ProviderErrorCode, ProviderStage, TokenUsage, ToolCall, ToolChoice, ToolResult,
 )
 from marketplace_agent.application.interfaces.marketplace import DatasetConflict
 from marketplace_agent.application.marketplace_queries import default_window
+from marketplace_agent.application.tools.history import HISTORY_GUIDANCE, HISTORY_TOOL, read_history
 from marketplace_agent.application.tools.marketplace import (
     PreparedTool, ToolExecutor, ToolRegistry, actionable_validation_feedback, error_result, json_size, json_text,
 )
@@ -82,9 +85,10 @@ _SYNTHESIS_INSTRUCTION = (
     "Cite every origin ID listed for that field. Use rates as proportions and prices in cents. "
     "Use an empty fact_checks array for proposals with no checkable premise. Avoid adding unrelated facts to fill it. "
     "State hypotheses as possibilities. "
-    "Put unresolved questions and missing data in uncertainties. "
-    "When the conversion assessment basis is available, cite its listing metrics ID and a relevant reference ID. "
-    "Include the exact uncertainty insufficient_evidence when the basis is unavailable or the evidence cannot support a useful conclusion."
+    "The application determines operational sufficiency from the conversion assessment basis and current citations. "
+    "When the basis is available, cite its listing metrics ID and a relevant reference ID. "
+    "Explain remaining data gaps, limits of interpretation and causal uncertainty in uncertainties. "
+    "Use the exact uncertainty insufficient_evidence when the basis is unavailable or you cite no current evidence."
 )
 _USAGE_FIELDS = tuple(field.name for field in fields(TokenUsage))
 
@@ -232,7 +236,7 @@ class InvestigationService:
 
     def investigate(self, request: InvestigationRequest) -> InvestigationResult:
         run = _Run(request, self._reader, self._clock, self._system_instruction,
-                   self._registry or ToolRegistry(), self._validation_feedback)
+                   self._registry or ToolRegistry(include_history=self._store is not None), self._validation_feedback)
         provider = None
         provider_error = None
         analysis = None
@@ -242,7 +246,7 @@ class InvestigationService:
         if rounds is not None:
             rounds = min(rounds, run.budget.llm_calls - 1)
         try:
-            initial = run.prepare(collection_rounds=rounds)
+            initial = run.prepare(collection_rounds=rounds, store=self._store)
             run.check_deadline()
             provider = self._provider_factory()
             run.check_deadline()
@@ -264,8 +268,7 @@ class InvestigationService:
                     provider = self._provider_factory()
                 analysis, interpretation = run.synthesize(provider, synthesis, byte_count, found_evidence=found_evidence)
                 cited = set(analysis.evidence_call_ids)
-                sufficient = (found_evidence and any(listing in cited and reference in cited for listing, reference in support)
-                              and not any(item.strip().casefold() == "insufficient_evidence" for item in analysis.uncertainties))
+                sufficient = found_evidence and any(listing in cited and reference in cited for listing, reference in support)
                 reason = StopReason.COMPLETED if sufficient else StopReason.INSUFFICIENT_EVIDENCE
         except _InvalidFinal as stop:
             reason = stop.reason
@@ -376,7 +379,7 @@ class _Run:
             usage, argument_validation, provider_diagnostic, field_path=field_path, assessment_gap=assessment_gap,
         ))
 
-    def prepare(self, *, collection_rounds: int | None) -> LlmRequest:
+    def prepare(self, *, collection_rounds: int | None, store: InvestigationStore | None = None) -> LlmRequest:
         self.record("scope", "resolving")
         self.check_deadline()
         receipt = self.reader.dataset_receipt()
@@ -393,14 +396,27 @@ class _Run:
         scope = InvestigationScope(listing, window, reference - timedelta(days=HISTORY_DAYS),
                                    self.request.response_hours, self.request.minimum_sample)
         self.scope = scope
-        self.executor = ToolExecutor(self.reader, scope, self.registry, self.check_deadline)
+        history = (partial(read_history, store, receipt.fingerprint, scope, self.check_deadline)
+                   if store is not None and self.registry.allows(HISTORY_TOOL) else None)
+        self.executor = ToolExecutor(self.reader, scope, self.registry, self.check_deadline, history=history)
         self.record("scope", "resolved")
-        context = {"objective": self.request.objective, "listing_id": listing.id, "seller_id": listing.seller_id,
-                   "category_id": listing.category_id, "product_family_id": listing.product_family_id,
-                   "condition": listing.condition, "region": listing.region, "start": window.start.isoformat(),
-                   "end": window.end.isoformat(), "as_of": window.as_of.isoformat(),
-                   "history_start": scope.history_start.isoformat(),
-                   "response_sla_hours": scope.response_hours, "minimum_sample": scope.minimum_sample}
+        context: JsonObject = {
+            "objective": self.request.objective, "listing_id": listing.id, "seller_id": listing.seller_id,
+            "category_id": listing.category_id, "product_family_id": listing.product_family_id,
+            "condition": listing.condition, "region": listing.region, "start": window.start.isoformat(),
+            "end": window.end.isoformat(), "as_of": window.as_of.isoformat(),
+            "history_start": scope.history_start.isoformat(),
+            "response_sla_hours": scope.response_hours, "minimum_sample": scope.minimum_sample,
+        }
+        if history is not None and store is not None:
+            self.check_deadline()
+            try:
+                context["eligible_history"] = bool(
+                    store.list_run_ids(receipt.fingerprint, listing.id, limit=1, as_of=window.as_of)
+                )
+            except InvestigationStorageError:
+                context["eligible_history"] = None
+                self.record("history", "availability_unknown", code="read_failed")
         instruction = self.system_instruction
         if collection_rounds is not None:
             instruction = (f"{_COLLECTION_INSTRUCTION} {AUTHORIZED_SCOPE_INSTRUCTION} "
@@ -527,9 +543,14 @@ class _Run:
 
     def synthesis_request(self, initial: LlmRequest, found_evidence: bool) -> tuple[LlmRequest, list[tuple[str, str]]]:
         facts, support = prepare_synthesis_facts(self.cache.values())
-        content = json_text({"scope": loads(initial.messages[0].text), **facts, "checkable_fields": checkable_fields(facts),
-                             "collection_found_new_evidence": found_evidence})
-        request = LlmRequest(messages=(LlmMessage("user", content),), system_instruction=_SYNTHESIS_INSTRUCTION,
+        context = {"scope": loads(initial.messages[0].text), **facts, "checkable_fields": checkable_fields(facts),
+                   "collection_found_new_evidence": found_evidence}
+        instruction = _SYNTHESIS_INSTRUCTION
+        for result in self.cache.values():
+            if result.name == HISTORY_TOOL:
+                context["historical_context"] = result.payload
+                instruction = f"{instruction} {HISTORY_GUIDANCE}"
+        request = LlmRequest(messages=(LlmMessage("user", json_text(context)),), system_instruction=instruction,
                              tool_choice=ToolChoice.NONE)
         return request, support
 
@@ -688,7 +709,8 @@ class _Run:
                         code=None if fits else "result_too_large")
             if not fits:
                 return self.executor.oversized(prepared), False
-            self.evidence[call.id] = EvidenceRef(call.id, call.name, cached.call_id)
+            if call.name != HISTORY_TOOL:
+                self.evidence[call.id] = EvidenceRef(call.id, call.name, cached.call_id)
             return result, False
         return self._read_tool(call, prepared, limit)
 
@@ -714,6 +736,8 @@ class _Run:
         if result.is_error:
             return result, False
         self.cache[prepared.cache_key] = result
+        if call.name == HISTORY_TOOL:
+            return result, False
         self.evidence[call.id] = EvidenceRef(call.id, call.name, call.id, _evidence_excerpt(result))
         if call.name != "get_conversations":
             return result, True

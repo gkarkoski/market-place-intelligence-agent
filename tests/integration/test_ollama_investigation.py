@@ -20,6 +20,7 @@ from marketplace_agent.diagnostics import ollama_tool_calling as experiment
 from marketplace_agent.infrastructure.llm._ollama_http import HttpReply
 from marketplace_agent.infrastructure.llm.ollama import OllamaProvider
 from marketplace_agent.infrastructure.persistence.investigation_reads import SQLiteInvestigationReader
+from marketplace_agent.infrastructure.persistence.investigations import SQLiteInvestigationStore
 from marketplace_agent.infrastructure.persistence.marketplace import dataset_fingerprint
 from marketplace_agent.infrastructure.persistence.sqlite import connect, migrate
 from marketplace_agent.main import main
@@ -273,7 +274,8 @@ def test_first_sufficient_batch_moves_to_fresh_synthesis_without_tools(database,
     assert result["counters"]["tools_rejected"] == 1
     assert [event["stage"] for event in result["trace"] if event["outcome"] == "started"] == ["collection", "synthesis"]
     assert all(event["outcome"] != "ended_with_open_gap" for event in result["trace"])
-    assert len(collect["tools"]) == 6 and "format" not in collect
+    assert len(collect["tools"]) == 7 and "format" not in collect
+    assert any(tool["function"]["name"] == "get_previous_investigations" for tool in collect["tools"])
     assert "Batch independent, complementary reads" in collect["messages"][0]["content"]
     assert "Collection rounds remaining, including this round: 2." in collect["messages"][0]["content"]
     assert "tools" not in synthesize and synthesize["format"] == DEDICATED_SYNTHESIS_SCHEMA
@@ -342,6 +344,8 @@ def test_collection_guides_a_reference_gap_and_reuses_duplicate_reads(database, 
 
 
 def test_collection_reports_unavailable_listing_coverage_and_respects_the_models_stop(database, monkeypatch, capsys):
+    # Keep the history availability field identical in the two byte-budget scenarios.
+    monkeypatch.setattr(SQLiteInvestigationStore, "save", lambda self, record: True)
     with connect(database, writable=True) as connection:
         connection.execute("DELETE FROM listing_metric_days")
 
@@ -602,6 +606,8 @@ def test_cli_facts_come_from_scoped_reads_even_when_model_text_distorts_them(
 
 
 def test_synthesis_charges_its_prompt_against_the_global_context_budget(database, monkeypatch, capsys):
+    # Keep the history availability field identical in the two byte-budget scenarios.
+    monkeypatch.setattr(SQLiteInvestigationStore, "save", lambda self, record: True)
     first = completion(calls=[tool("get_listing_metrics")])
     exchange = Exchange(first, final(["call-1"]))
     _, result, _ = _synthesis_run(database, exchange, monkeypatch, capsys, "--collection-rounds", "1")

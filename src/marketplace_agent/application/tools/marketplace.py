@@ -1,4 +1,4 @@
-"""Six authorized read tools bound to one immutable investigation scope."""
+"""Authorized read tools bound to one immutable investigation scope."""
 
 from collections.abc import Callable
 from copy import deepcopy
@@ -14,6 +14,7 @@ from marketplace_agent.application.interfaces.investigation_reads import (
 )
 from marketplace_agent.application.interfaces.llm import JsonObject, ToolCall, ToolDefinition, ToolResult
 from marketplace_agent.application.marketplace_queries import metrics_payload, price_benchmark_payload
+from marketplace_agent.application.tools.history import HISTORY_GUIDANCE, HISTORY_TOOL
 from marketplace_agent.domain.metrics import (
     MetricsWindow, calculate_listing_metrics, calculate_price_benchmark, utc_midnight,
 )
@@ -68,7 +69,7 @@ def actionable_validation_feedback(tool: str, validation: ArgumentValidation) ->
 
 
 class ToolRegistry:
-    """The approved tool names and argument schemas for Phase 3."""
+    """Advertise only reads available to the current investigation."""
 
     _summaries = {
         "get_listing": "Read scoped listing attributes and bounded title and description excerpts.",
@@ -78,12 +79,20 @@ class ToolRegistry:
         "get_category_metrics": "Read category and segment aggregates for the current and prior window, excluding the subject.",
     }
 
-    def __init__(self, *, explicit_usage: bool = True) -> None:
+    def __init__(self, *, explicit_usage: bool = True, include_history: bool = False) -> None:
+        summaries = self._summaries.copy()
+        if include_history:
+            summaries[HISTORY_TOOL] = (
+                "Optionally read prior investigations for this listing and dataset. "
+                "The eligible_history context field indicates availability (null means unknown). "
+                "For example, use history to revisit a recurring gap or guide a current check. "
+                f"{HISTORY_GUIDANCE}"
+            )
         self._definitions = {
             name: ToolDefinition(name, f"{description} {_SCOPED_ARGUMENTS}" if explicit_usage else description, {
                 "type": "object", "properties": {}, "additionalProperties": False,
             })
-            for name, description in self._summaries.items()
+            for name, description in summaries.items()
         }
         paged_description = "Read a bounded page of conversation excerpts for the scoped listing and window."
         self._definitions["get_conversations"] = ToolDefinition(
@@ -150,12 +159,13 @@ class ToolExecutor:
 
     def __init__(
         self, reader: InvestigationReader, scope: InvestigationScope, registry: ToolRegistry,
-        check_deadline: Callable[[], None],
+        check_deadline: Callable[[], None], *, history: Callable[[], JsonObject] | None = None,
     ) -> None:
         self._reader = reader
         self._scope = scope
         self._registry = registry
         self._check_deadline = check_deadline
+        self._history = history
         self._cursors: dict[str, ConversationPosition] = {}
         self._handlers: dict[str, Callable[[], JsonObject]] = {
             "get_listing": self._listing,
@@ -174,7 +184,7 @@ class ToolExecutor:
     def prepare(
         self, call: ToolCall, *, on_invalid: Callable[[ArgumentValidation], None] | None = None,
     ) -> PreparedTool | ToolResult:
-        if not self._registry.allows(call.name):
+        if not self._registry.allows(call.name) or (call.name == HISTORY_TOOL and self._history is None):
             return error_result(call, "unknown_tool")
         arguments = call.arguments
         if not isinstance(arguments, dict):
@@ -230,11 +240,35 @@ class ToolExecutor:
     def execute(self, prepared: PreparedTool, byte_limit: int) -> ToolRead:
         if prepared.name == "get_conversations":
             return self._conversations(prepared, byte_limit)
+        if prepared.name == HISTORY_TOOL:
+            return self._previous_investigations(prepared, byte_limit)
         payload = self._handlers[prepared.name]()
         result = ToolResult(prepared.call_id, prepared.name, payload)
         if json_size(asdict(result)) <= byte_limit:
             return ToolRead(result)
         return ToolRead(self.oversized(prepared))
+
+    def _previous_investigations(self, prepared: PreparedTool, byte_limit: int) -> ToolRead:
+        assert self._history is not None
+        result = ToolResult(prepared.call_id, prepared.name, self._read(self._history))
+        items = result.payload["previous_investigations"]
+        assert isinstance(items, list)
+        if len(items) > 1 and json_size(asdict(result)) > byte_limit:
+            items.pop()
+            result.payload["has_more"] = True
+        if items and json_size(asdict(result)) > byte_limit:
+            # Keep complete statements with their references and validation status or omit them together.
+            latest = items[0]
+            assert isinstance(latest, dict)
+            latest["details_truncated"] = True
+            for key in ("recommendations", "hypotheses", "historical_facts"):
+                rows = latest[key]
+                assert isinstance(rows, list)
+                while rows and json_size(asdict(result)) > byte_limit:
+                    rows.pop()
+        if json_size(asdict(result)) > byte_limit:
+            return ToolRead(self.oversized(prepared))
+        return ToolRead(result)
 
     @staticmethod
     def oversized(prepared: PreparedTool) -> ToolResult:

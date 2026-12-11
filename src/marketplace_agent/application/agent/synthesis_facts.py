@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from typing import TypeGuard
 
 from marketplace_agent.application.interfaces.llm import JsonObject, JsonValue, ToolResult
+from marketplace_agent.application.tools.history import HISTORY_TOOL
 
 
 def _object(value: JsonValue) -> JsonObject:
@@ -79,7 +80,7 @@ def prepare_synthesis_facts(results: Iterable[ToolResult]) -> tuple[JsonObject, 
     listing: JsonObject = {}
     context_ids: set[str] = set()
     for result in results:
-        if result.is_error:
+        if result.is_error or result.name == HISTORY_TOOL:
             continue
         call_id, payload = result.call_id, result.payload
         if result.name == "get_listing_metrics":

@@ -1,6 +1,7 @@
 """Durable terminal results. This port is never exposed as a model tool."""
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Protocol
 
 from marketplace_agent.application.agent.contracts import InvestigationResult
@@ -32,6 +33,8 @@ class InvestigationStore(Protocol):
         """Return the durable snapshot only within the requested listing and dataset."""
         ...
 
-    def list_run_ids(self, dataset_fingerprint: str, listing_id: str) -> tuple[str, ...]:
-        """Return the listing's runs in reverse commit order."""
+    def list_run_ids(
+        self, dataset_fingerprint: str, listing_id: str, *, limit: int | None = None, as_of: datetime | None = None,
+    ) -> tuple[str, ...]:
+        """Return newest commits first, optionally bounded by count and analysis cutoff."""
         ...
