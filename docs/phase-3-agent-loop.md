@@ -540,3 +540,16 @@ The first two jacket runs produced identical deterministic facts and cited the s
 Operational sufficiency uses the deterministic basis and validated current citations. The synthesis preserves the model's uncertainty. The initial `eligible_history` flag and the tool description guide optional recall. Offline tests validated scoped retrieval and exclusion from current evidence. With zero history calls across six live runs, autonomous use by this model remains inconclusive, including after the flag was introduced.
 
 The last two runs matched all 27 structured premises. In Jaqueta 3, the synthesis called the 3.36% contact rate low without a contact-rate benchmark, described zero observed sales without qualifying the partial coverage, and speculated about effects of price and SLA breaches. In Cavaquinho 3, the synthesis associated an undefined contact rate with weak engagement despite seven observed contacting buyers and absent views coverage. The supported rating applies to each structured premise. Descriptions, comparisons in prose and causal claims still require judgment.
+
+## Phase 5.3 integrated validation
+
+Two manual local Ollama runs with `qwen3:8b` reused the Phase 5.2 experimental history, the 28-day synthetic window and its December 1, 2026 UTC cutoff. Both chose to request human review. Neither trace contained a call to `get_previous_investigations`.
+
+| Run | Source run ID | Outcome | Supported premises | Review disposition |
+|---|---|---|---:|---|
+| Jaqueta 4 | `e5eb79afb3b547e0a49d950bd1c6b1f3` | `completed` | 15 | `pending` |
+| Cavaquinho 4 | `70d7c7167d1341f88ae5c681e9d667d7` | `insufficient_evidence` | 3 | `rejected` by local test operator |
+
+The operator resolved the Cavaquinho request through the CLI with a reviewer label and note explicitly marked as test data. The identical replay produced byte-for-byte equal JSON, including the original resolution timestamp. The operator reported that a replay with a different note was rejected. SQLite reported schema v2, eight investigations, 22 evidence records, `ok` integrity and zero foreign key violations.
+
+There were 18 supported structured premises. The Jaqueta synthesis still described a 3.36% contact rate as low without a contact-rate benchmark and generalized zero observed sales from partial sales coverage. The Cavaquinho correctly reported missing contact-rate coverage and four comparable listings against a minimum of five. Its description of improved seller responsiveness suggests a change over time that the current cohort comparison cannot establish. The autonomous review requests and the recorded disposition demonstrate the workflow. Assessing the prose and any causal claims still requires judgment.

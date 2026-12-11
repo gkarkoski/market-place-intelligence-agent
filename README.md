@@ -164,6 +164,23 @@ Historical observations can suggest what to investigate. Prior hypotheses and re
 
 I verified retrieval offline. In six live `qwen3:8b` runs, the model made zero history requests, including after it received the availability flag. The live experiment verified persistence and left voluntary recall inconclusive. [Phase 5.2 results](docs/phase-3-agent-loop.md#phase-52-integrated-validation)
 
+### Review requests
+
+An investigation can include `review_request` when the agent decides that human judgment would help. The request starts as `pending` and stores its reason and current evidence citations alongside the originating run. The model can also finish the investigation without a request.
+
+Run these commands in CMD from the repository root. Set `REVIEW_RUN_ID` to a run ID returned by `review list`, then inspect the investigation first. Add the same `--db` argument to each command when using a copy of the dataset.
+
+```cmd
+set "LISTING_ID=038d4d5ec7475cf6979005a6438108d3"
+.\.venv\Scripts\python.exe -X utf8 -m marketplace_agent.main review list --listing-id "%LISTING_ID%"
+set /p "REVIEW_RUN_ID=Enter a run ID from the list: "
+.\.venv\Scripts\python.exe -X utf8 -m marketplace_agent.main review show --listing-id "%LISTING_ID%" --run-id "%REVIEW_RUN_ID%"
+```
+
+To record your decision, run `review resolve` with the same listing and run IDs, `--disposition approved` or `--disposition rejected`, `--reviewer` with your name and `--note` with your reason. The disposition is a local audit record. Repeating the same disposition, reviewer and note returns the saved resolution. [Review contract](ARCHITECTURE.md#phase-53--human-review)
+
+Both live `qwen3:8b` runs chose to request review. I recorded an experimental disposition for the cavaquinho and left the jacket pending. Replaying the same decision returned a byte-for-byte identical response. [Phase 5.3 results and limitations](docs/phase-3-agent-loop.md#phase-53-integrated-validation)
+
 ## Providers
 
 | Provider | Setup and use |

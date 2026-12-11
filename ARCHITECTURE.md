@@ -127,7 +127,7 @@ Ollama is an explicitly selected local REST adapter for Phase 3. Its defaults ar
 | get_category_metrics | Read permitted benchmark aggregates and sample size for the investigated listing's category |
 | get_previous_investigations | Read bounded historical context for the authorized listing and dataset, subject to the analysis cutoff |
 | save_investigation | Application-mediated validated write |
-| request_human_review | Application-mediated idempotent write |
+| request_human_review | Optional structured review proposal. The application validates it and creates one pending request per investigation. |
 | schedule_follow_up | Application-mediated bounded scheduling |
 
 The final three capabilities use structured action proposals followed by deterministic policy enforcement. Each read tool declares its access scope. Reject out-of-scope listing requests, invalid dates, arbitrary SQL, unregistered functions and excessive data requests. Aggregate permissions authorize only the stated summaries and sample sizes. No real seller contact, price change, deletion or external action.
@@ -139,7 +139,7 @@ Use SQLite with explicit versioned schema migrations, foreign keys, short transa
 
 ### Phase 5.1 — Persistent investigation storage
 
-The CLI injects an [InvestigationStore](src/marketplace_agent/application/interfaces/investigation_store.py) into the application service. The [SQLite adapter](src/marketplace_agent/infrastructure/persistence/investigations.py) owns a separate file next to the marketplace. Its application ID and schema version distinguish it from the seed database. The six marketplace tools keep their read-only connection. The model cannot request writes. Diagnostic runners can omit the store.
+The CLI injects an [InvestigationStore](src/marketplace_agent/application/interfaces/investigation_store.py) into the application service. The [SQLite adapter](src/marketplace_agent/infrastructure/persistence/investigations.py) owns a separate file next to the marketplace. Its application ID and schema version distinguish it from the seed database. The six marketplace tools keep their read-only connection. The application controls writes and diagnostic runners can omit the store.
 
 After provider cleanup and result validation, one short `BEGIN IMMEDIATE` transaction commits the terminal snapshot across three tables or rolls it all back.
 
@@ -166,6 +166,14 @@ The response contains up to two prior runs. It preserves the recording time, win
 Historical references use `run_id/call_id` to prevent collisions with current calls. The projection retains the original source of cited cache aliases. The tool call itself and any cache hit are excluded from current evidence, deterministic facts, checkable fields and sufficiency checks. Dedicated synthesis receives a separate `historical_context` only after a successful request. The next durable result does not recursively embed that context. The model can still misinterpret prior material in its prose.
 
 The tool shares the existing call, time, result and context budgets. A third eligible ID signals `has_more` without loading another snapshot. When space is tight, the executor first drops the older entry and flags `has_more`, then removes whole proposals or metrics with `details_truncated`. If the minimum envelope cannot fit, it returns `result_too_large`. A failed lookup returns `read_failed` and an empty history returns a successful empty list.
+
+### Phase 5.3 — Human Review
+
+With a store configured, the final response can include an optional `review_request` with `reason` and `evidence_call_ids`. The model chooses whether human judgment would help, including for unresolved discrepancies and data gaps. Citations must come from the validated current analysis. An empty list is valid when a review concerns a gap with no supporting citation. The final validator rejects review objects with unknown fields, blank or oversized reasons, and invalid or duplicate references. A request can be accepted with either `completed` or `insufficient_evidence`, following successful synthesis and validation.
+
+The application commits the pending request in the same transaction as its source investigation, using the run ID as a unique key and foreign key. The request keeps its original reason, evidence references and UTC timestamp. Replaying the same investigation preserves its request and any human disposition. The history database migrates to schema v2 on write. Existing v1 history is readable before migration.
+
+Local operators use `review list`, `review show` and `review resolve`. The CLI derives the dataset fingerprint from the selected marketplace, and detail and resolution require the source listing and run IDs. A resolution records `approved` or `rejected`, an operator name, a note and the UTC resolution time. The first committed resolution is final. An identical replay returns the stored result and a conflicting replay gets an error. The recorded reviewer name is local operator attribution. A disposition records a human judgment for audit purposes.
 
 ### Planned actions and scheduling
 
