@@ -15,6 +15,7 @@ from marketplace_agent.application.interfaces.investigation_store import (
 from marketplace_agent.application.interfaces.llm import FinishReason, LlmResponse, ProviderErrorCode, ToolCall
 from marketplace_agent.application.tools.history import HISTORY_TOOL
 from marketplace_agent.application.tools.marketplace import json_size
+from marketplace_agent.domain.human_review import ReviewDisposition, ReviewResolution
 from marketplace_agent.domain.metrics import MetricsWindow
 from marketplace_agent.infrastructure.llm.fake import FakeProvider
 from marketplace_agent.infrastructure.persistence.investigation_reads import SQLiteInvestigationReader
@@ -43,19 +44,22 @@ def dataset(tmp_path):
     return path
 
 
-def investigate(dataset, store=None, listing="a", failure=None):
+def investigate(dataset, store=None, listing="a", failure=None, *, review_request=None):
     calls = LlmResponse(FinishReason.TOOL_CALLS, tool_calls=(
         ToolCall("metrics", "get_listing_metrics", {}), ToolCall("price", "get_market_comparison", {}),
         ToolCall("repeat", "get_listing_metrics", {}), ToolCall("listing", "get_listing", {}),
     ))
     proposal = {"statement": "Check exposure.", "evidence_call_ids": ["metrics"],
                 "fact_checks": [{"field": "listing.views.observed", "expected": 123}]}
-    synthesis = LlmResponse(FinishReason.STOP, text=dumps({
+    analysis = {
         "summary": "Review the evidence.", "evidence_call_ids": ["metrics", "price"],
         "uncertainties": [] if listing == "a" else ["insufficient_evidence"],
         "hypotheses": [proposal],
         "recommendations": [{**proposal, "fact_checks": [{"field": "", "expected": "rejected-private-value"}]}],
-    }))
+    }
+    if review_request is not None:
+        analysis["review_request"] = review_request
+    synthesis = LlmResponse(FinishReason.STOP, text=dumps(analysis))
     scripts = iter(((calls,), (failure or synthesis,)))
     request = InvestigationRequest(listing, response_hours=24, minimum_sample=1, objective="Private fixture objective")
     with connect(dataset) as db:
@@ -74,6 +78,7 @@ def test_restart_recovers_validated_snapshot_with_original_order_and_aliases(dat
     assert (saved["response_hours"], saved["minimum_sample"]) == (24, 1)
     expected = loads(dumps(asdict(result)))
     del expected["trace"]
+    del expected["review_request"]
     assert {key: saved[key] for key in expected} == expected
     assert saved["evidence"][2]["original_call_id"] == "metrics"
     assert saved["evidence"][2]["excerpt"] is None
@@ -423,3 +428,114 @@ def test_prior_instructions_remain_untrusted_and_cannot_enter_new_facts(dataset,
     assert injected in synthesis.messages[0].text and not synthesis.tools
     assert injected not in dumps(asdict(run))
     assert run.stop_reason is StopReason.INSUFFICIENT_EVIDENCE
+
+
+_REVIEW = {"reason": "Check whether the available exposure evidence is representative.", "evidence_call_ids": ["metrics"]}
+
+
+def test_pending_review_is_scoped_atomic_and_idempotent(dataset, tmp_path):
+    path = tmp_path / "history.sqlite3"
+    store = SQLiteInvestigationStore(path)
+    result = investigate(dataset, store, review_request=_REVIEW)
+    assert result.stop_reason is StopReason.COMPLETED
+    assert list(result.analysis.evidence_call_ids) == ["metrics", "price"]
+    pending = store.get_review(FINGERPRINT, "a", result.run_id)
+    assert pending["status"] == "pending" and pending["disposition"] is pending["reviewer"] is None
+    assert pending["requested_at"] == store.get(FINGERPRINT, "a", result.run_id)["recorded_at"]
+    assert pending["reason"] == _REVIEW["reason"] and pending["evidence_call_ids"] == ["metrics"]
+    replay = InvestigationRecord(FINGERPRINT, 24, 1, result)
+    assert store.save(replay) is False
+    with pytest.raises(InvestigationConflict):
+        store.save(replace(replay, result=replace(result, review_request=None)))
+    reopened = SQLiteInvestigationStore(path)
+    assert reopened.list_reviews(FINGERPRINT, "a") == (pending,)
+    assert reopened.list_reviews(FINGERPRINT, "b") == reopened.list_reviews("b" * 64, "a") == ()
+    approval = ReviewResolution(ReviewDisposition.APPROVED, "fixture analyst", "Evidence reviewed.")
+    assert reopened.resolve_review(FINGERPRINT, "b", result.run_id, approval) is None
+    assert reopened.resolve_review("b" * 64, "a", result.run_id, approval) is None
+    assert reopened.get_review(FINGERPRINT, "a", result.run_id) == pending
+    with connect(path) as db:
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert db.execute("SELECT count(*) FROM human_reviews").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("proposal", [
+    {"reason": "   ", "evidence_call_ids": []},
+    {**_REVIEW, "disposition": "approved"},
+    {**_REVIEW, "listing_id": "b"},
+    {**_REVIEW, "evidence_call_ids": ["other-run"]},
+    {**_REVIEW, "evidence_call_ids": ["metrics", "metrics"]},
+    {**_REVIEW, "evidence_call_ids": ["listing"]},  # Current evidence omitted from the final citations.
+])
+def test_invalid_review_proposal_cannot_create_pending_work(dataset, tmp_path, proposal):
+    store = SQLiteInvestigationStore(tmp_path / "history.sqlite3")
+    result = investigate(dataset, store, review_request=proposal)
+    assert result.stop_reason is StopReason.INVALID_FINAL and result.review_request is None
+    assert store.list_reviews(FINGERPRINT, "a") == ()
+    fault, = (event for event in result.trace if event.outcome == "invalid_final" and event.field_path)
+    assert fault.field_path.startswith("$.review_request")
+
+
+def test_review_and_source_rollback_together(dataset, tmp_path):
+    path = tmp_path / "history.sqlite3"
+    store = SQLiteInvestigationStore(path)
+    original = investigate(dataset, store)
+    with connect(path, writable=True) as db:
+        db.execute("""CREATE TRIGGER fail_review BEFORE INSERT ON human_reviews
+                      BEGIN SELECT RAISE(ABORT, 'fixture failure'); END""")
+    with pytest.raises(InvestigationStorageError):
+        investigate(dataset, store, review_request=_REVIEW)
+    assert store.list_run_ids(FINGERPRINT, "a") == (original.run_id,)
+    with connect(path) as db:
+        assert db.execute("SELECT DISTINCT run_id FROM investigation_evidence").fetchall()[0][0] == original.run_id
+    assert store.list_reviews(FINGERPRINT, "a") == ()
+
+
+@pytest.mark.parametrize("disposition", ["approved", "rejected"])
+def test_human_disposition_is_explicit_and_cannot_be_overwritten(dataset, capsys, disposition):
+    path = dataset.with_name(dataset.name + ".investigations.sqlite3")
+    store = SQLiteInvestigationStore(path)
+    original = dataset.read_bytes()
+    assert main(["review", "list", "--db", str(dataset), "--listing-id", "a"]) == 0
+    assert loads(capsys.readouterr().out) == [] and not path.exists()
+    result = investigate(dataset, store, review_request=_REVIEW)
+    scope = ["--db", str(dataset), "--listing-id", "a"]
+    run_scope = [*scope, "--run-id", result.run_id]
+    assert main(["review", "list", *scope]) == 0
+    queued, = loads(capsys.readouterr().out)
+    assert queued["status"] == "pending" and queued["evidence_call_ids"] == ["metrics"]
+    assert main(["review", "show", *run_scope]) == 0
+    detail = loads(capsys.readouterr().out)
+    assert detail["investigation"]["run_id"] == result.run_id
+    assert detail["review"] == queued
+
+    command = ["review", "resolve", *run_scope, "--disposition", disposition,
+               "--reviewer", "fixture operator", "--note", "Recorded only by the CLI test."]
+    assert main(command) == 0
+    resolved = loads(capsys.readouterr().out)
+    assert resolved["status"] == disposition
+    assert resolved["reviewer"] == "fixture operator" and resolved["requested_at"] == queued["requested_at"]
+    assert resolved["note"] == command[-1]
+    assert datetime.fromisoformat(resolved["resolved_at"]) >= datetime.fromisoformat(resolved["requested_at"])
+    assert main(command) == 0 and loads(capsys.readouterr().out) == resolved
+    assert main([*command[:-1], "Attempt to overwrite the audit note."]) == 1
+    assert "different resolution" in capsys.readouterr().err
+    assert store.get_review(FINGERPRINT, "a", result.run_id) == resolved
+    assert dataset.read_bytes() == original
+
+
+def test_legacy_history_migrates_and_keeps_original_replay_digest(dataset, tmp_path):
+    path = tmp_path / "legacy.sqlite3"
+    store = SQLiteInvestigationStore(path)
+    prior = investigate(dataset, store)
+    with connect(path, writable=True) as db:
+        db.execute("DROP TABLE human_reviews")
+        db.execute("PRAGMA user_version = 1")
+    assert store.list_reviews(FINGERPRINT, "a") == ()
+    assert store.get(FINGERPRINT, "a", prior.run_id)["run_id"] == prior.run_id
+    with connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert store.save(InvestigationRecord(FINGERPRINT, 24, 1, prior)) is False
+    reviewed = investigate(dataset, store, review_request=_REVIEW)
+    assert store.list_run_ids(FINGERPRINT, "a") == (reviewed.run_id, prior.run_id)
+    assert store.get_review(FINGERPRINT, "a", reviewed.run_id)["status"] == "pending"

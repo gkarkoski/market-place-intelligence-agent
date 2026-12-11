@@ -11,6 +11,7 @@ import pytest
 
 from marketplace_agent.application.agent.contracts import (
     DEDICATED_SYNTHESIS_SCHEMA, PRELIMINARY_ANALYSIS_SCHEMA, InvestigationBudget, InvestigationRequest, StopReason,
+    with_review_request,
 )
 from marketplace_agent.application.agent.service import (
     AUTHORIZED_SCOPE_INSTRUCTION, BASE_INVESTIGATION_INSTRUCTION, InvestigationService,
@@ -278,7 +279,7 @@ def test_first_sufficient_batch_moves_to_fresh_synthesis_without_tools(database,
     assert any(tool["function"]["name"] == "get_previous_investigations" for tool in collect["tools"])
     assert "Batch independent, complementary reads" in collect["messages"][0]["content"]
     assert "Collection rounds remaining, including this round: 2." in collect["messages"][0]["content"]
-    assert "tools" not in synthesize and synthesize["format"] == DEDICATED_SYNTHESIS_SCHEMA
+    assert "tools" not in synthesize and synthesize["format"] == with_review_request(DEDICATED_SYNTHESIS_SCHEMA)
     assert len(synthesize["messages"]) == 2 and [m["role"] for m in synthesize["messages"]] == ["system", "user"]
     assert all(payload["truncate"] is payload["shift"] is False and payload["model"] == MODEL
                for payload in (collect, synthesize))
@@ -289,6 +290,29 @@ def test_first_sufficient_batch_moves_to_fresh_synthesis_without_tools(database,
     assert evidence["conversion_assessment_basis"] == {"available": True, "listing_metrics_call_id": "call-1",
                                                        "reference_call_ids": ["call-3"]}
     assert "out-of-scope" not in dumps(synthesize) and evidence["collection_found_new_evidence"] is True
+
+
+def test_dedicated_synthesis_can_request_review_for_insufficient_evidence(database, monkeypatch, capsys):
+    proposal = {"reason": "A human should verify whether another benchmark is available.", "evidence_call_ids": ["call-1"]}
+    response = completion(dumps({
+        "summary": "The listing metrics need a peer comparison.",
+        "evidence_call_ids": ["call-1"], "uncertainties": ["insufficient_evidence"], "review_request": proposal,
+        "hypotheses": [], "recommendations": [],
+    }))
+    exchange = Exchange(completion(calls=[tool("get_listing_metrics")]), response)
+    status, result, (collection, synthesis) = _synthesis_run(
+        database, exchange, monkeypatch, capsys, "--collection-rounds", "1",
+    )
+    assert "review_request" not in collection["messages"][0]["content"]
+    assert "review_request" in synthesis["messages"][0]["content"]
+    assert "review_request" not in synthesis["format"]["required"] and "tools" not in synthesis
+    assert status == 1 and result["stop_reason"] == "insufficient_evidence"
+    assert result["review_request"] == proposal
+    scope = ["--db", str(database), "--listing-id", "subject", "--run-id", result["run_id"]]
+    assert main(["review", "show", *scope]) == 0
+    shown = loads(capsys.readouterr().out)
+    assert shown["review"]["status"] == "pending" and shown["investigation"]["review_request"] == proposal
+    assert shown["investigation"]["facts"] == result["facts"]
 
 
 @pytest.mark.parametrize("reference", ["get_seller_metrics", "get_category_metrics"])

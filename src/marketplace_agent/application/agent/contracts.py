@@ -6,6 +6,7 @@ from enum import StrEnum
 from re import fullmatch
 
 from marketplace_agent.application.interfaces.llm import JsonObject, ProviderDiagnostic, TokenUsage
+from marketplace_agent.domain.human_review import HumanReviewRequest, REVIEW_REASON_MAX_LENGTH
 from marketplace_agent.domain.marketplace import Listing
 from marketplace_agent.domain.metrics import DEFAULT_MIN_COMPARABLES, DEFAULT_RESPONSE_HOURS, MetricsWindow
 
@@ -212,6 +213,22 @@ DEDICATED_SYNTHESIS_SCHEMA: JsonObject = {
 }
 
 
+def with_review_request(schema: JsonObject) -> JsonObject:
+    """Extend the final response schema for runs with durable internal actions."""
+    properties = schema["properties"]
+    assert isinstance(properties, dict)
+    return {**schema, "properties": {**properties, "review_request": {"anyOf": [
+        {"type": "null"},
+        {
+            "type": "object", "additionalProperties": False, "required": ["reason", "evidence_call_ids"],
+            "properties": {
+                "reason": {"type": "string", "minLength": 1, "maxLength": REVIEW_REASON_MAX_LENGTH},
+                "evidence_call_ids": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    ]}}}
+
+
 @dataclass(frozen=True, slots=True)
 class EvidenceRef:
     call_id: str
@@ -294,3 +311,4 @@ class InvestigationResult:
     facts: JsonObject = field(default_factory=dict)
     interpretation: InvestigationInterpretation | None = None
     decision_validation: DecisionValidation | None = None
+    review_request: HumanReviewRequest | None = None

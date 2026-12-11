@@ -13,6 +13,7 @@ from marketplace_agent.application.interfaces.investigation_store import (
     InvestigationConflict, InvestigationRecord, InvestigationStorageError,
 )
 from marketplace_agent.application.interfaces.llm import JsonObject
+from marketplace_agent.domain.human_review import ReviewResolution
 from marketplace_agent.infrastructure.persistence.sqlite import connect, write_transaction
 
 _APPLICATION_ID = 0x4D494148  # MIAH
@@ -59,7 +60,30 @@ _MIGRATIONS = ((
         CHECK ((analysis IS NULL) = (decision_validation IS NULL)),
         CHECK (interpretation IS NULL OR analysis IS NOT NULL)
     )""",
-),)
+), (
+    """CREATE TABLE human_reviews (
+        run_id TEXT NOT NULL PRIMARY KEY REFERENCES investigations(run_id),
+        reason TEXT NOT NULL CHECK (length(trim(reason)) BETWEEN 1 AND 300),
+        evidence_call_ids TEXT NOT NULL CHECK (json_valid(evidence_call_ids) AND json_type(evidence_call_ids) = 'array'),
+        requested_at TEXT NOT NULL,
+        disposition TEXT CHECK (disposition IN ('approved', 'rejected')),
+        reviewer TEXT CHECK (length(trim(reviewer)) BETWEEN 1 AND 80),
+        note TEXT CHECK (length(trim(note)) BETWEEN 1 AND 500),
+        resolved_at TEXT,
+        CHECK ((disposition IS NULL) = (reviewer IS NULL)
+               AND (disposition IS NULL) = (note IS NULL)
+               AND (disposition IS NULL) = (resolved_at IS NULL))
+    )""",
+))
+
+_REVIEW_SELECT = """SELECT h.*, e.dataset_fingerprint, e.listing_id, e.stop_reason,
+                           COALESCE(h.disposition, 'pending') AS status
+                    FROM executions e JOIN human_reviews h USING (run_id)
+                    WHERE e.dataset_fingerprint = ? AND e.listing_id = ?"""
+
+
+def investigation_history_path(dataset: Path) -> Path:
+    return dataset.with_name(dataset.name + ".investigations.sqlite3")
 
 
 def _schema(connection: sqlite3.Connection, *, writable: bool) -> None:
@@ -71,8 +95,8 @@ def _schema(connection: sqlite3.Connection, *, writable: bool) -> None:
         connection.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
     elif app_id != _APPLICATION_ID or not 1 <= version <= len(_MIGRATIONS):
         raise InvestigationStorageError("Incompatible history database.")
-    if not writable and version != len(_MIGRATIONS):
-        raise InvestigationStorageError("History migration required.")
+    if not writable:
+        return
     for number, statements in enumerate(_MIGRATIONS[version:], start=version + 1):
         for statement in statements:
             connection.execute(statement)
@@ -85,6 +109,12 @@ def _json(value: object) -> str:
 
 def _optional_json(value: object) -> str | None:
     return None if value is None else _json(value)
+
+
+def _review_row(row: sqlite3.Row) -> JsonObject:
+    result = dict(row)
+    result["evidence_call_ids"] = loads(result["evidence_call_ids"])
+    return result
 
 
 def _load(connection: sqlite3.Connection, fingerprint: str, listing_id: str, run_id: str) -> JsonObject | None:
@@ -112,6 +142,12 @@ def _load(connection: sqlite3.Connection, fingerprint: str, listing_id: str, run
         {**item, "excerpt": loads(item["excerpt"]) if item["excerpt"] is not None else None}
         for item in evidence
     ]
+    if connection.execute("PRAGMA user_version").fetchone()[0] >= 2:
+        review = connection.execute(
+            "SELECT reason, evidence_call_ids FROM human_reviews WHERE run_id = ?", (run_id,),
+        ).fetchone()
+        if review is not None:
+            result["review_request"] = _review_row(review)
     return result
 
 
@@ -138,6 +174,14 @@ class SQLiteInvestigationStore:
         # Trace events and provider-specific diagnostic captures are transient.
         data = asdict(replace(result, trace=()))
         del data["trace"]
+        review = result.review_request
+        if review is None:
+            del data["review_request"]  # Keep pre-review record digests valid on replay.
+        elif (result.analysis is None
+              or result.stop_reason not in ("completed", "insufficient_evidence")
+              or not set(review.evidence_call_ids).issubset(result.analysis.evidence_call_ids)
+              or not set(review.evidence_call_ids).issubset(ref.call_id for ref in result.evidence)):
+            raise InvestigationStorageError("Invalid review proposal for this investigation.")
         data.update(dataset_fingerprint=record.dataset_fingerprint, response_hours=record.response_hours,
                     minimum_sample=record.minimum_sample)
         digest = sha256(_json(data).encode("utf-8")).hexdigest()
@@ -149,13 +193,14 @@ class SQLiteInvestigationStore:
                 if previous["record_digest"] != digest:
                     raise InvestigationConflict("Conflicting investigation run ID.")
                 return False
+            recorded_at = datetime.now(UTC).isoformat()
             connection.execute(
                 """INSERT INTO executions (
                        run_id, record_digest, dataset_fingerprint, listing_id, recorded_at, response_hours, minimum_sample,
                        provider, model, stop_reason, elapsed_ms, evidence_status, counters, usage,
                        error_code, retryable, retry_after_seconds
                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (result.run_id, digest, record.dataset_fingerprint, result.listing_id, datetime.now(UTC).isoformat(),
+                (result.run_id, digest, record.dataset_fingerprint, result.listing_id, recorded_at,
                  record.response_hours, record.minimum_sample, result.provider, result.model, result.stop_reason,
                  result.elapsed_ms, result.evidence_status, _json(data["counters"]), _json(data["usage"]),
                  result.error_code, result.retryable, result.retry_after_seconds),
@@ -172,6 +217,12 @@ class SQLiteInvestigationStore:
                 (result.run_id, _json(data["facts"]), _optional_json(data["analysis"]),
                  _optional_json(data["interpretation"]), _optional_json(data["decision_validation"])),
             )
+            if review is not None:
+                connection.execute(
+                    """INSERT INTO human_reviews (run_id, reason, evidence_call_ids, requested_at)
+                       VALUES (?, ?, ?, ?)""",
+                    (result.run_id, review.reason, _json(review.evidence_call_ids), recorded_at),
+                )
         return True
 
     def get(self, dataset_fingerprint: str, listing_id: str, run_id: str) -> JsonObject | None:
@@ -197,3 +248,45 @@ class SQLiteInvestigationStore:
                    ORDER BY sequence DESC LIMIT ?""",
                 (dataset_fingerprint, listing_id, cutoff, cutoff, limit if limit is not None else -1),
             ))
+
+    def list_reviews(self, fingerprint: str, listing_id: str) -> tuple[JsonObject, ...]:
+        if not self._path.exists():
+            return ()
+        with self._open() as connection:
+            if connection.execute("PRAGMA user_version").fetchone()[0] < 2:
+                return ()
+            return tuple(_review_row(row) for row in connection.execute(
+                _REVIEW_SELECT + " ORDER BY e.sequence DESC", (fingerprint, listing_id),
+            ))
+
+    def get_review(self, fingerprint: str, listing_id: str, run_id: str) -> JsonObject | None:
+        if not self._path.exists():
+            return None
+        with self._open() as connection:
+            if connection.execute("PRAGMA user_version").fetchone()[0] < 2:
+                return None
+            row = connection.execute(_REVIEW_SELECT + " AND h.run_id = ?", (fingerprint, listing_id, run_id)).fetchone()
+            return _review_row(row) if row is not None else None
+
+    def resolve_review(
+        self, fingerprint: str, listing_id: str, run_id: str, resolution: ReviewResolution,
+    ) -> JsonObject | None:
+        if not self._path.exists():
+            return None
+        with self._open(writable=True) as connection, write_transaction(connection):
+            query = _REVIEW_SELECT + " AND h.run_id = ?"
+            scope = (fingerprint, listing_id, run_id)
+            row = connection.execute(query, scope).fetchone()
+            if row is None:
+                return None
+            fields = (resolution.disposition, resolution.reviewer, resolution.note)
+            if row["disposition"] is not None:
+                if tuple(row[key] for key in ("disposition", "reviewer", "note")) != fields:
+                    raise InvestigationConflict("Review already has a different resolution.")
+                return _review_row(row)
+            connection.execute(
+                """UPDATE human_reviews SET disposition = ?, reviewer = ?, note = ?, resolved_at = ?
+                   WHERE run_id = ? AND disposition IS NULL""",
+                (*fields, datetime.now(UTC).isoformat(), run_id),
+            )
+            return _review_row(connection.execute(query, scope).fetchone())

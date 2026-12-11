@@ -12,7 +12,7 @@ from time import perf_counter
 
 from marketplace_agent.application.agent.contracts import (
     DEDICATED_SYNTHESIS_SCHEMA, INTEGER_BUDGET_LIMITS, MAX_INVESTIGATION_SECONDS, PRELIMINARY_ANALYSIS_SCHEMA, TIME_BUDGET_FIELDS,
-    InvalidInvestigationBudget, InvestigationBudget, InvestigationRequest, StopReason,
+    InvalidInvestigationBudget, InvestigationBudget, InvestigationRequest, StopReason, with_review_request,
 )
 from marketplace_agent.application.agent.service import MAX_COLLECTION_ROUNDS, InvestigationService
 from marketplace_agent.application.interfaces.investigation_store import InvestigationStorageError
@@ -29,7 +29,7 @@ from marketplace_agent.domain.metrics import (
     DEFAULT_MIN_COMPARABLES, DEFAULT_RESPONSE_HOURS, MetricsWindow, utc_midnight,
 )
 from marketplace_agent.infrastructure.persistence.investigation_reads import SQLiteInvestigationReader
-from marketplace_agent.infrastructure.persistence.investigations import SQLiteInvestigationStore
+from marketplace_agent.infrastructure.persistence.investigations import SQLiteInvestigationStore, investigation_history_path
 from marketplace_agent.infrastructure.llm.ollama import OllamaProvider
 from marketplace_agent.infrastructure.persistence.marketplace import SQLiteMarketplace, dataset_fingerprint
 from marketplace_agent.infrastructure.persistence.sqlite import connect
@@ -118,7 +118,9 @@ def _factory(args: argparse.Namespace, diagnostics: OllamaLimitDiagnostics | Non
         return lambda: OllamaProvider(
             args.model, base_url=load_ollama_url(args.ollama_url), context_tokens=args.ollama_context_tokens,
             think=args.ollama_think, temperature=args.ollama_temperature,
-            final_schema=(DEDICATED_SYNTHESIS_SCHEMA if args.collection_rounds is not None else PRELIMINARY_ANALYSIS_SCHEMA),
+            final_schema=with_review_request(
+                DEDICATED_SYNTHESIS_SCHEMA if args.collection_rounds is not None else PRELIMINARY_ANALYSIS_SCHEMA,
+            ),
             on_limited_response=diagnostics.observe if diagnostics else None,
         )
     raise ValueError("Live investigation requires --live, an explicit --provider and an approved --model.")
@@ -190,7 +192,7 @@ def run_investigation(args: argparse.Namespace) -> int:
                 if (receipt.fingerprint != SYNTHETIC_BASELINE_FINGERPRINT
                         or dataset_fingerprint(connection, receipt.identity) != SYNTHETIC_BASELINE_FINGERPRINT):
                     return _reject_configuration(args, "Text capture requires the verified original synthetic snapshot.")
-            history = SQLiteInvestigationStore(args.db.with_name(args.db.name + ".investigations.sqlite3"))
+            history = SQLiteInvestigationStore(investigation_history_path(args.db))
             service = InvestigationService(reader, factory, provider=args.provider, model=args.model,
                                            collection_rounds=args.collection_rounds, store=history)
             result = service.investigate(request)
@@ -205,6 +207,8 @@ def run_investigation(args: argparse.Namespace) -> int:
         del payload["interpretation"]
     if result.decision_validation is None:
         del payload["decision_validation"]
+    if result.review_request is None:
+        del payload["review_request"]
     if diagnostics is not None:
         payload["ollama_limit_diagnostics"] = diagnostics.report(result.run_id)
     if args.provider == "ollama":

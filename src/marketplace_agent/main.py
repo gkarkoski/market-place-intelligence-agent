@@ -15,6 +15,7 @@ from marketplace_agent.config import (
 from marketplace_agent.investigation_cli import _numeric_option, add_investigation_command, add_ollama_options, run_investigation
 from marketplace_agent.marketplace_cli import add_marketplace_commands
 from marketplace_agent.provider_smoke import run_ollama_smoke, run_provider_smoke
+from marketplace_agent.review_cli import add_review_command, run_review
 
 
 def _provider_smoke(args: argparse.Namespace) -> int:
@@ -91,12 +92,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     add_ollama_options(smoke)
     add_marketplace_commands(subparsers)
     add_investigation_command(subparsers)
+    add_review_command(subparsers)
     args = parser.parse_args(argv)
     if args.command is None:
         parser.print_help()
         return 0
     if args.command == "investigate":
         return run_investigation(args)
+    if args.command == "review":
+        return run_review(args)
 
     if hasattr(args, "marketplace_handler"):
         try:
