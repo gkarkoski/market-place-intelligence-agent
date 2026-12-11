@@ -20,7 +20,7 @@ from marketplace_agent.application.interfaces.marketplace import DatasetConflict
 from marketplace_agent.application.marketplace_queries import default_window
 from marketplace_agent.config import (
     APPROVED_OLLAMA_MODELS, DEFAULT_OLLAMA_CONTEXT_TOKENS, DEFAULT_OLLAMA_TEMPERATURE, GEMINI_MAX_OUTPUT_TOKENS,
-    MAX_OLLAMA_CONTEXT_TOKENS, MIN_OLLAMA_CONTEXT_TOKENS, load_gemini_api_key, load_ollama_url,
+    MAX_OLLAMA_CONTEXT_TOKENS, MIN_OLLAMA_CONTEXT_TOKENS, PREFERRED_OLLAMA_MODEL, load_gemini_api_key, load_ollama_url,
     ollama_context_error, valid_ollama_temperature,
 )
 from marketplace_agent.diagnostics.ollama_limit import OllamaLimitDiagnostics
@@ -69,7 +69,7 @@ def add_investigation_command(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument("--response-hours", type=int, default=DEFAULT_RESPONSE_HOURS)
     parser.add_argument("--min-comparables", type=int, default=DEFAULT_MIN_COMPARABLES)
     parser.add_argument("--provider", choices=("fake", "gemini", "ollama"), default="fake")
-    parser.add_argument("--model")
+    parser.add_argument("--model", help=f"Explicit live model. Preferred Ollama tag: {PREFERRED_OLLAMA_MODEL}.")
     parser.add_argument("--live", action="store_true", help="Permit requests to the explicitly selected model.")
     parser.add_argument("--fake-scenario", choices=("healthy", "price"), default="healthy")
     parser.add_argument("--trace", action="store_true")

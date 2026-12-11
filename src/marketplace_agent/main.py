@@ -9,7 +9,9 @@ from json import dumps
 
 from marketplace_agent.application.agent.contracts import MAX_INVESTIGATION_OUTPUT_TOKENS, MAX_INVESTIGATION_SECONDS
 from marketplace_agent.application.interfaces.llm import CapabilityCheck, ProviderError, ProviderErrorCode, ProviderStage
-from marketplace_agent.config import DEFAULT_OLLAMA_CONTEXT_TOKENS, DEFAULT_OLLAMA_TEMPERATURE, ProviderSelection
+from marketplace_agent.config import (
+    DEFAULT_OLLAMA_CONTEXT_TOKENS, DEFAULT_OLLAMA_TEMPERATURE, PREFERRED_OLLAMA_MODEL, ProviderSelection,
+)
 from marketplace_agent.investigation_cli import _numeric_option, add_investigation_command, add_ollama_options, run_investigation
 from marketplace_agent.marketplace_cli import add_marketplace_commands
 from marketplace_agent.provider_smoke import run_ollama_smoke, run_provider_smoke
@@ -81,7 +83,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     smoke.add_argument("--live", action="store_true", help="Allow requests to the selected live provider.")
     smoke.add_argument("--provider", choices=("ollama",), help="Explicitly select Ollama. Gemini uses local settings.")
-    smoke.add_argument("--model", help="Explicit Ollama model tag.")
+    smoke.add_argument("--model", help=f"Explicit Ollama model tag. Preferred: {PREFERRED_OLLAMA_MODEL}.")
     smoke.add_argument("--timeout-seconds", type=_numeric_option("timeout_seconds", float),
                        help=f"Ollama timeout in seconds (0, {MAX_INVESTIGATION_SECONDS}]. Default 20.")
     smoke.add_argument("--max-output-tokens", type=_numeric_option("max_output_tokens", int),

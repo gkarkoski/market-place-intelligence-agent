@@ -3,7 +3,12 @@ from pathlib import Path
 import pytest
 
 from marketplace_agent.application.interfaces.llm import ProviderError
-from marketplace_agent.config import load_settings
+from marketplace_agent.config import APPROVED_OLLAMA_MODELS, PREFERRED_OLLAMA_MODEL, load_settings
+
+
+def test_local_preference_preserves_explicit_non_experimental_choices() -> None:
+    assert PREFERRED_OLLAMA_MODEL == "qwen3:8b"
+    assert APPROVED_OLLAMA_MODELS == {"qwen3:8b", "qwen2.5:7b", "qwen3:4b"}
 
 
 def test_environment_overrides_dotenv_without_exposing_the_key(tmp_path: Path) -> None:

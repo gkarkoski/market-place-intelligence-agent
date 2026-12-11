@@ -497,3 +497,22 @@ The final manual checks used the same synthetic listings and 28-day window as Ex
 - **Cavaquinho.** Collection ended with an open gap after two rounds. View coverage was absent, so the listing contact rate was unavailable. Four malformed premises were isolated with `invalid_fact_check_field`, and all four affected proposals were `not_supported`. Two additional checks used a field absent from the fact index and remained `inconclusive`. The generated text called the unavailable contact rate low and attributed it to poor visibility. The observed data could not establish that cause.
 
 Phase 4 is approved for deterministic fact output, autonomous collection, and structured premise validation. A `supported` basis confirms only the cited structured premises. The status of the run covers operational completion and evidence sufficiency, while written explanations, causal conclusions, and action suitability still require semantic review. These two live runs confirm the corrections for these cases. General semantic accuracy and performance remain unmeasured.
+
+### Local model benchmarks after Phase 4
+
+The four local `data/diagnostics/benchmark-*.json` reports use the same November 3–December 1 window and cutoff as the final checks above. Each requested 8,192 context tokens, temperature 0, a 120-second request timeout and 2,048 output tokens per generation. Times and token counts are per run. No tool request was rejected.
+
+| Model | Listing | Thinking requested | Result | Elapsed | Input / output tokens | LLM calls | Tools executed |
+|---|---|---|---|---:|---:|---:|---:|
+| `qwen3:8b` | Jaqueta | auto | `completed` | 46.072 s | 1,916 / 1,859 | 2 | 2 |
+| `qwen3:8b` | Cavaquinho | auto | `insufficient_evidence` | 48.409 s | 4,157 / 2,341 | 3 | 4 |
+| `qwen3-vl:8b` | Jaqueta | auto | `provider_limit` | 85.582 s | 995 / 2,048 | 1 | 0 |
+| `qwen3-vl:8b` | Jaqueta | off | `provider_limit` | 80.903 s | 993 / 2,048 | 1 | 0 |
+
+I prefer `qwen3:8b` locally for its structured premises in this small sample. Both runs took longer than the corresponding `qwen2.5:7b` runs above. The latter remains an explicit alternative. Tool choices varied, and one run per listing cannot establish general superiority.
+
+- **Jaqueta.** All six proposal bases were `supported`. The model still expressed cent amounts as whole reais. The asking price was BRL 270.00 and the median BRL 205.90. It called a 3.36% contact rate low without collecting a contact-rate benchmark. Partial sales coverage cannot establish unmet demand.
+- **Cavaquinho.** Four proposal bases were `supported` and one was `inconclusive` because the listing contact rate was unavailable. Seven distinct buyers had made contact. Missing views prevent a rate calculation and do not establish poor engagement. The seller's partial coverage is distinct from the listing's absent coverage. The four comparable listings fell short of the required five.
+- **VL.** Both initial generations ended with `done_reason=length`, empty content and no tool calls. The diagnostics reported thinking present even with `off` requested. Neither attempt reached synthesis. The cause and the model's ability to investigate under other settings remain inconclusive. The experimental tag was removed from the allowlist.
+
+These reports predate durable storage. They remain local and are not imported into history. A supported premise never certifies the wording, units, causal explanation or proposed action.

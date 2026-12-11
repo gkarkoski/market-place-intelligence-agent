@@ -144,14 +144,14 @@ These examples use scripted model turns and actual SQLite reads. Read `facts` fo
 
 ### Local Ollama
 
-Run a local Ollama `0.40.21` daemon with cloud features disabled (`OLLAMA_NO_CLOUD=1` in the daemon's environment) and the `qwen2.5:7b` model available. The adapter checks the daemon version, cloud status and model capability before generation. The project uses a configurable 8,192-token context and temperature 0. `--ollama-context-tokens`, `--ollama-temperature` and `--ollama-think` control Ollama generation settings. Settings apply only to explicitly selected Ollama runs.
+I prefer `qwen3:8b` for local investigations. I keep `qwen2.5:7b` as an explicit alternative. Both require a local Ollama `0.40.21` daemon with cloud features disabled (`OLLAMA_NO_CLOUD=1` in the daemon's environment). The adapter checks the daemon version, cloud status and model capability before generation. The project uses a configurable 8,192-token context and temperature 0. `--ollama-context-tokens`, `--ollama-temperature` and `--ollama-think` control Ollama generation settings. The CLI requires an explicit live model and never switches models automatically.
 
 ```powershell
-.\.venv\Scripts\python.exe -X utf8 -m marketplace_agent.main provider-smoke --live --provider ollama --model qwen2.5:7b
-.\.venv\Scripts\python.exe -X utf8 -m marketplace_agent.main investigate --listing-id 038d4d5ec7475cf6979005a6438108d3 --live --provider ollama --model qwen2.5:7b --collection-rounds 2 --trace
+.\.venv\Scripts\python.exe -X utf8 -m marketplace_agent.main provider-smoke --live --provider ollama --model qwen3:8b
+.\.venv\Scripts\python.exe -X utf8 -m marketplace_agent.main investigate --listing-id 038d4d5ec7475cf6979005a6438108d3 --live --provider ollama --model qwen3:8b --collection-rounds 2 --timeout-seconds 120 --max-output-tokens 2048 --trace
 ```
 
-The endpoint defaults to loopback. Set `OLLAMA_BASE_URL` locally or use `--ollama-url` to select another loopback URL. I verified the two-turn smoke test at 4,096 tokens and ran the synthetic context-overflow probe at both 4,096 and 8,192 tokens. I recorded the full investigation configuration and live results in [Experiment I](docs/phase-3-agent-loop.md#experiment-i--scoped-facts-and-evidence-sufficiency).
+The endpoint defaults to loopback. Set `OLLAMA_BASE_URL` locally or use `--ollama-url` to select another loopback URL. The investigation example uses the request timeout and output cap from the [local benchmarks](docs/phase-3-agent-loop.md#local-model-benchmarks-after-phase-4). My earlier smoke and context checks and [Experiment I](docs/phase-3-agent-loop.md#experiment-i--scoped-facts-and-evidence-sufficiency) used `qwen2.5:7b`.
 
 ### Optional Gemini
 
@@ -194,4 +194,6 @@ I exposed deterministic facts and their call IDs in the CLI, added gap guidance 
 
 I closed Phase 4 after two live checks with Ollama and `qwen2.5:7b`. Jaqueta sarja Horizonte returned `completed`, with `matched_with_tolerance` on four checks covering two contact rates. Cavaquinho Estação C3 returned `insufficient_evidence`, with four malformed premises isolated and their proposals marked `not_supported`. [Phase 4 validation results](docs/phase-3-agent-loop.md#phase-4-integrated-validation)
 
-I still review the model's prose against `facts`. In the final runs, the jacket's summary reversed an on-time reply comparison, and the cavaquinho's summary described an unavailable contact rate as low. Model explanations can misread the direction or scope of a comparison and infer a cause from an association. Blocking operations can also outlast the cooperative deadline. Durable investigations, review workflows, scheduling, unattended operation and API packaging remain on the [roadmap](ROADMAP.md).
+I still review the model's prose against `facts`. In the final runs, the jacket's summary reversed an on-time reply comparison, and the cavaquinho's summary described an unavailable contact rate as low. In later checks, `qwen3:8b` reproduced both terminal outcomes but confused cents with reais despite matching the structured premises. Both `qwen3-vl:8b` attempts reached the generation limit before requesting a tool. The VL results are inconclusive. [Benchmark details](docs/phase-3-agent-loop.md#local-model-benchmarks-after-phase-4)
+
+Blocking operations can outlast the cooperative deadline. Review workflows, scheduling, unattended operation and API packaging remain on the [roadmap](ROADMAP.md).
