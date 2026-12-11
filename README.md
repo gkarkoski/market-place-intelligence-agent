@@ -65,6 +65,7 @@ flowchart TD
     FACTS -->|Structured facts| RESULT["Facts, Analysis, Evidence, Decision Validation and Optional Trace"]
     REVIEW --> RESULT
     RESULT -->|Save terminal result| HISTORY[("SQLite investigation history")]
+    TOOLS <-->|Optional scoped history read| HISTORY
 classDef orchestration fill:#c2410c,stroke:#fb923c,color:#ffffff,stroke-width:1.5px;
     classDef collection fill:#17365d,stroke:#60a5fa,color:#dbeafe,stroke-width:1.5px;
     classDef deterministic fill:#163d2a,stroke:#4ade80,color:#dcfce7,stroke-width:1.5px;
@@ -94,7 +95,7 @@ classDef orchestration fill:#c2410c,stroke:#fb923c,color:#ffffff,stroke-width:1.
 - `domain` owns marketplace entities, date windows and metric definitions.
 - `application` owns the investigation phases, provider contracts, tool validation and sufficiency check. The same budgets apply through collection and synthesis.
 - `infrastructure` handles SQLite reads, transactional history storage, provider transport and conversation replay. Dedicated synthesis starts a fresh conversation with the same Ollama model and receives the scope and prepared facts.
-- The six read tools cover listing attributes, listing metrics, comparable asking prices, seller metrics, conversation excerpts and category aggregates. The provisional analysis contains a summary, evidence IDs and uncertainties.
+- Six marketplace tools cover listing attributes, listing metrics, comparable asking prices, seller metrics, conversation excerpts and category aggregates. A seventh read tool lets the agent consult prior investigations. The provisional analysis contains a summary, evidence IDs and uncertainties.
 
 See the [architecture](ARCHITECTURE.md), [metric definitions](docs/phase-2-data-model.md#metric-definitions) and [agent implementation](docs/phase-3-agent-loop.md).
 
@@ -133,7 +134,7 @@ These examples use scripted model turns and actual SQLite reads. Read `facts` fo
 
 `analysis` carries the model's summary, citations and uncertainties. In dedicated synthesis, `interpretation` lists hypotheses and recommended next checks with evidence IDs and structured premises. `decision_validation` reviews those items in the same order. `supported` applies only to the structured premises that match their cited facts. `not_supported` flags a rejected premise, a contradiction or a missing source citation. `inconclusive` covers missing checks or unavailable values. For example, a premise about `listing.sla.late` must cite listing metrics. A comparison against the seller also needs the seller metrics call.
 
-`decision_validation.model_text_status` marks the prose as inconclusive. The written conclusion, causal claims and the suitability of actions still require review. Exit code `0` indicates operational completion, with evidence sufficiency checked in dedicated synthesis. Other operational stops exit with `1`, and invalid input or scope exits with `2`. With `--trace`, `ended_with_open_gap` identifies a collection stop that left an assessment gap. `fact_check_rejected` identifies an isolated invalid premise, and `invalid_final` identifies a rejected synthesis. Both rejection events provide a diagnostic code and a field path. Unreported token usage remains unknown.
+`decision_validation.model_text_status` marks the prose as inconclusive. The written conclusion, causal claims and the suitability of actions still require review. In dedicated synthesis, the application determines operational sufficiency from the deterministic basis and valid citations to the current listing metrics and a usable reference. The model's `uncertainties` remain in the analysis. Exit code `0` indicates operational completion. Other operational stops exit with `1`, and invalid input or scope exits with `2`. With `--trace`, `ended_with_open_gap` identifies a collection stop that left an assessment gap. `fact_check_rejected` identifies an isolated invalid premise, and `invalid_final` identifies a rejected synthesis. Both rejection events provide a diagnostic code and a field path. Unreported token usage remains unknown.
 
 ### Inspect saved investigations
 
@@ -153,7 +154,15 @@ print(dumps(store.get(fp, listing, ids[0]), indent=2) if ids else "No saved runs
 '@ | .\.venv\Scripts\python.exe -X utf8 -
 ```
 
-Each new CLI investigation gets a fresh `run_id`. Replaying the same terminal record leaves its original timestamp, evidence and decisions intact. Reusing its ID for a different result fails. The application also records scoped failures and insufficient evidence. A storage failure exits with code 1 and `history_unavailable`. The model has no history tool and receives no previous investigations. See the [storage contract](ARCHITECTURE.md#phase-51--persistent-investigation-storage).
+Each new CLI investigation gets a fresh `run_id`. Replaying the same terminal record leaves its original timestamp, evidence and decisions intact. Reusing its ID for a different result fails. The application also records scoped failures and insufficient evidence. A storage failure exits with code 1 and `history_unavailable`. See the [storage contract](ARCHITECTURE.md#phase-51--persistent-investigation-storage).
+
+### How the agent uses memory
+
+I let the model decide whether to call `get_previous_investigations` with `{}`. The application can return up to two recent results for the same listing and dataset with an analysis cutoff no later than the current one. The initial context includes only the availability flag `eligible_history`. The model can request the contents to revisit a recurring gap or guide a current check. The scripted CLI examples above exercise storage without requesting memory.
+
+Historical observations can suggest what to investigate. Prior hypotheses and recommendations keep their original premise ratings and remain unverified text. For example, a previous high asking price cannot establish today's price or explain a current decline in contacts. Only current marketplace reads can supply evidence IDs and satisfy the current assessment. I use `--trace` to see whether the model requested history. The [memory contract](ARCHITECTURE.md#phase-52--agent-memory) describes the limits and reference format.
+
+I verified retrieval offline. In six live `qwen3:8b` runs, the model made zero history requests, including after it received the availability flag. The live experiment verified persistence and left voluntary recall inconclusive. [Phase 5.2 results](docs/phase-3-agent-loop.md#phase-52-integrated-validation)
 
 ## Providers
 
@@ -204,6 +213,7 @@ I ran the smoke test with `gemini-3.1-flash-lite` and got `Provider smoke passed
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/integration/test_investigation_storage.py
 .\.venv\Scripts\python.exe -m pip check
 ```
 

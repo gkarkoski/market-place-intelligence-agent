@@ -100,7 +100,7 @@ Phase 3 defaults to 8 generations, 12 admitted tool calls, a 120-second cooperat
 
 The investigation instruction and tool descriptions tell the model that the application has already authorized scope. Empty-argument tools receive `{}`. Conversation pagination accepts an optional page size and the opaque cursor issued by that tool in this run. The same application validators reject invalid calls for each provider. Corrective feedback derives from validation metadata and fixed guidance, and fits within the existing result and context byte limits.
 
-The Ollama CLI can separate autonomous collection and synthesis. The application switches once the collected facts provide a usable conversion assessment basis or collection stops within its existing bounds. It builds a fresh no-tools request from the authorized scope and successful reads. The stages share one investigation budget and use the same model and adapter. Insufficient evidence is a separate terminal outcome.
+The Ollama CLI can separate autonomous collection and synthesis. The application switches once the collected facts provide a usable conversion assessment basis or collection stops within its existing bounds. It builds a fresh no-tools request from the authorized scope and successful reads. The stages share one investigation budget and use the same model and adapter. After successful synthesis and validation, operational completion requires a deterministic assessment basis and citations to both current sources that form it. The application preserves every validated uncertainty in the analysis, including the `insufficient_evidence` marker. Interpretive or causal uncertainty remains possible even with an operationally sufficient basis.
 
 Phase 4.1 adds `facts` to the investigation result. The application projects the sanitized successful reads through the existing deterministic fact preparation and includes the authorized window and original call IDs. `facts` carries the canonical metrics, comparisons, coverage and availability states in both investigation modes.
 
@@ -125,7 +125,7 @@ Ollama is an explicitly selected local REST adapter for Phase 3. Its defaults ar
 | get_seller_metrics | Read permitted response aggregates for the investigated listing's seller |
 | get_conversations | Read bounded, synthetic conversation data |
 | get_category_metrics | Read permitted benchmark aggregates and sample size for the investigated listing's category |
-| get_previous_investigations | Read validated history for the listing |
+| get_previous_investigations | Read bounded historical context for the authorized listing and dataset, subject to the analysis cutoff |
 | save_investigation | Application-mediated validated write |
 | request_human_review | Application-mediated idempotent write |
 | schedule_follow_up | Application-mediated bounded scheduling |
@@ -139,7 +139,7 @@ Use SQLite with explicit versioned schema migrations, foreign keys, short transa
 
 ### Phase 5.1 — Persistent investigation storage
 
-The CLI injects an [InvestigationStore](src/marketplace_agent/application/interfaces/investigation_store.py) into the application service. The [SQLite adapter](src/marketplace_agent/infrastructure/persistence/investigations.py) owns a separate file next to the marketplace. Its application ID and schema version distinguish it from the seed database. The six tools keep their read-only marketplace connection. The model cannot read history or request writes. Diagnostic runners can omit the store.
+The CLI injects an [InvestigationStore](src/marketplace_agent/application/interfaces/investigation_store.py) into the application service. The [SQLite adapter](src/marketplace_agent/infrastructure/persistence/investigations.py) owns a separate file next to the marketplace. Its application ID and schema version distinguish it from the seed database. The six marketplace tools keep their read-only connection. The model cannot request writes. Diagnostic runners can omit the store.
 
 After provider cleanup and result validation, one short `BEGIN IMMEDIATE` transaction commits the terminal snapshot across three tables or rolls it all back.
 
@@ -154,6 +154,18 @@ The service checks citations and premises before saving. Unsupported and inconcl
 The repository serializes competing writes before checking the unique run ID and SHA-256 digest of the durable fields. An identical replay succeeds without writing another row. A different snapshot or scope with the same ID raises a conflict. A fresh invocation creates another run, even for the same listing and window. Both history queries require the seed receipt fingerprint and listing ID. The repository orders entries by insertion sequence. The fingerprint identifies the seed snapshot and is not recomputed on every run.
 
 Committed records survive process restarts. In-flight work, provider conversations, prompts, credentials, tool arguments, full conversation bodies, trace events and diagnostic captures stay outside history. There is no automatic history retrieval, interrupted-run resumption or follow-up execution in this increment.
+
+### Phase 5.2 — Agent Memory
+
+The registry offers `get_previous_investigations` when a history store is configured. The executor receives only a scoped read callback. The model can request `{}` or skip the read. The [history projection](src/marketplace_agent/application/tools/history.py) reuses `list_run_ids` and `get` with the dataset receipt fingerprint and authorized listing ID. The query filters by the saved UTC analysis cutoff before limiting the newest commits. Recording time tracks wall-clock execution separately from the synthetic observation window. Earlier runs with the same cutoff remain eligible.
+
+When the tool is available, the initial context carries `eligible_history`. The application checks the same listing, dataset and cutoff with a one-ID lookup and sends only the resulting `true` or `false`. A lookup error produces `null` and a trace event. The tool description gives examples of when recall can guide an investigation. Loading snapshots remains an optional tool action.
+
+The response contains up to two prior runs. It preserves the recording time, window, run ID, stop reason, evidence status, SLA and sample minimum. Selected historical metrics are separate from generated hypotheses and recommendations. Each proposal keeps its citations and original `basis_status`. The saved `model_text_status` applies to the prose. A prior `supported` rating only confirms the prior structured premises. No previous text grants authority or counts as a current measurement.
+
+Historical references use `run_id/call_id` to prevent collisions with current calls. The projection retains the original source of cited cache aliases. The tool call itself and any cache hit are excluded from current evidence, deterministic facts, checkable fields and sufficiency checks. Dedicated synthesis receives a separate `historical_context` only after a successful request. The next durable result does not recursively embed that context. The model can still misinterpret prior material in its prose.
+
+The tool shares the existing call, time, result and context budgets. A third eligible ID signals `has_more` without loading another snapshot. When space is tight, the executor first drops the older entry and flags `has_more`, then removes whole proposals or metrics with `details_truncated`. If the minimum envelope cannot fit, it returns `result_too_large`. A failed lookup returns `read_failed` and an empty history returns a successful empty list.
 
 ### Planned actions and scheduling
 

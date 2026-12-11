@@ -13,6 +13,7 @@ flowchart LR
     R --> D[(Read-only SQLite)]
     S --> O[Analysis, evidence, counters and trace]
     S -->|Phase 5.1 terminal snapshot| H[(Separate SQLite history)]
+    T -->|Phase 5.2 optional read| H
 ```
 
 The read `Protocol` serves the same architectural purpose as a repository interface injected into a .NET application service. The protocol is structural, so a compatible test double can implement its methods without inheriting from an infrastructure base class. The CLI acts as the composition root. The SQLite adapter applies explicit SQL projections as one might do with dedicated EF Core read projections or parameterized SQL, selecting exactly the fields and aggregate populations the use case needs.
@@ -31,12 +32,15 @@ The input schema for each tool below is `{"type":"object","properties":{},"addit
 | `get_seller_metrics` | Current-window aggregate for the subject seller, with subject inclusion and counts of all and other eligible listings |
 | `get_conversations` | Keyset page of openings and message excerpts within the listing's fixed scope |
 | `get_category_metrics` | Category and comparable-segment aggregates excluding the subject. Includes current and prior periods, coverage and current-minus-prior differences |
+| `get_previous_investigations` | Optional scoped background from up to two earlier runs. Available with the history store. Historical references and memory tool calls cannot be cited as current evidence. |
 
 ```json
 {"type":"object","properties":{"cursor":{"type":"string","minLength":32,"maxLength":32},"limit":{"type":"integer","minimum":1,"maximum":5}},"additionalProperties":false}
 ```
 
 Pagination defaults to three conversations. The application checks both cursor ownership and type, and rejects boolean limits. The adapter orders openings by `(started_at, id)` and messages by `(sent_at, id)`. Only messages strictly before the cutoff are visible. A result includes up to four messages per conversation and up to 240 Unicode characters per message. The executor can return fewer conversations to fit its byte budget and shorten the bodies in a single-conversation page. Body, count and byte-driven page truncation are visible. The next cursor always resumes after the last returned opening. Buyer keys are excluded. A page is a limited reading of short baseline-v1 conversations and has no claim to statistical representativeness.
+
+The [Phase 5.2 memory contract](../ARCHITECTURE.md#phase-52--agent-memory) keeps historical context separate from current evidence. The lookup counts toward the same tool budget. A history-only batch adds no current evidence and cannot fill an assessment gap. Historical benchmark reports below describe the tools available when each experiment ran.
 
 ## Cohorts and calculations
 
@@ -517,3 +521,22 @@ I prefer `qwen3:8b` locally for its structured premises in this small sample. Bo
 - **VL.** Both initial generations ended with `done_reason=length`, empty content and no tool calls. The diagnostics reported thinking present even with `off` requested. Neither attempt reached synthesis. The cause and the model's ability to investigate under other settings remain inconclusive. The experimental tag was removed from the allowlist.
 
 These reports predate durable storage. They remain local and are not imported into history. A supported premise never certifies the wording, units, causal explanation or proposed action.
+
+## Phase 5.2 integrated validation
+
+Six manual `qwen3:8b` runs used the same November 3–December 1, 2026 window and December 1 UTC cutoff in an isolated SQLite copy. The second run for each listing had one eligible prior investigation. The third had two eligible prior investigations and ran after the availability flag was added. SQLite reported six executions, six investigations, 16 evidence records, an `ok` integrity check and zero foreign key violations.
+
+| Run | Outcome | Evidence records | Supported premises | Memory requests |
+|---|---|---:|---:|---:|
+| Jaqueta 1 | `completed` | 2 | 8 / 8 | 0 |
+| Jaqueta 2 | `insufficient_evidence` | 2 | 4 / 4 | 0 |
+| Cavaquinho 1 | `insufficient_evidence` | 3 | 4 / 12 | 0 |
+| Cavaquinho 2 | `insufficient_evidence` | 3 | 10 / 10 | 0 |
+| Jaqueta 3 | `completed` | 2 | 15 / 15 | 0 |
+| Cavaquinho 3 | `insufficient_evidence` | 4 | 12 / 12 | 0 |
+
+The first two jacket runs produced identical deterministic facts and cited the same usable listing and seller metrics. The second emitted the exact `insufficient_evidence` marker and stopped as insufficient under the previous rule. The third completed with listing metrics and a usable price reference. All three cavaquinho runs lacked an operational basis and reported insufficient evidence.
+
+Operational sufficiency uses the deterministic basis and validated current citations. The synthesis preserves the model's uncertainty. The initial `eligible_history` flag and the tool description guide optional recall. Offline tests validated scoped retrieval and exclusion from current evidence. With zero history calls across six live runs, autonomous use by this model remains inconclusive, including after the flag was introduced.
+
+The last two runs matched all 27 structured premises. In Jaqueta 3, the synthesis called the 3.36% contact rate low without a contact-rate benchmark, described zero observed sales without qualifying the partial coverage, and speculated about effects of price and SLA breaches. In Cavaquinho 3, the synthesis associated an undefined contact rate with weak engagement despite seven observed contacting buyers and absent views coverage. The supported rating applies to each structured premise. Descriptions, comparisons in prose and causal claims still require judgment.
