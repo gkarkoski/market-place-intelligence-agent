@@ -8,7 +8,7 @@ A fictional marketplace has more listings than analysts can manually investigate
 |---|---|---|
 | Language | Python 3.11+ | Learn agent internals and ecosystem |
 | Orchestration | Python-native loop | Transparent control, no agent framework |
-| LLM | Gemini first; local alternative | Free-tier target, portable architecture |
+| LLM | Fake by default, Gemini or local Ollama by explicit selection | Free-tier target, portable architecture |
 | Persistence | SQLite | Low setup cost, local MVP |
 | Interface | CLI first, API later | Validate core behavior before transport |
 | Autonomy | Controlled | Evidence gathering and bounded internal actions |
@@ -29,10 +29,10 @@ flowchart TD
   P --> L[Local adapter]
   A --> T[Validated tool registry]
   T --> R[Read repositories]
-  R --> DB[(SQLite)]
+  R --> DB[(Read-only marketplace SQLite)]
   A --> V[Result validation and policy]
   V --> APP
-  APP --> DB
+  APP --> I[(SQLite investigation history)]
   APP --> Q
   APP --> H[Human review records]
   A --> O[Logs and evaluation]
@@ -112,7 +112,7 @@ Phase 4.3 checks structured `fact_checks` from dedicated synthesis against the c
 
 Continuous ratios and averages allow `math.isclose` with `rel_tol=1e-12` and `abs_tol=1e-15` to absorb decimal serialization differences. Counts, prices in cents, booleans, comparison directions and other categorical values use exact equality. A malformed premise within a valid list is replaced in place by a sanitized rejection containing its code and field path. The remaining premises and proposals are still evaluated. Invalid list structure, list limits and citation integrity are enforced at their existing boundaries.
 
-`decision_validation.model_text_status` marks generated prose as inconclusive in both investigation modes. A `supported` basis covers only the structured premises supplied with the proposal. Semantic alignment with the model's sentence, causal conclusions and action suitability still require review. A rejected final response produces an `invalid_final` trace event with a fixed diagnostic code and a schema-based field path. A rejected individual premise produces `fact_check_rejected` with the same diagnostic fields. Malformed JSON uses the root path `$`. The diagnostics contain no rejected model text or values. The application uses only in-memory facts from the current run. The status of the investigation still describes execution and evidence sufficiency, with no additional provider calls or writes. [Phase 4 integrated validation](docs/phase-3-agent-loop.md#phase-4-integrated-validation)
+`decision_validation.model_text_status` marks generated prose as inconclusive in both investigation modes. A `supported` basis covers only the structured premises supplied with the proposal. Semantic alignment with the model's sentence, causal conclusions and action suitability still require review. A rejected final response produces an `invalid_final` trace event with a fixed diagnostic code and a schema-based field path. A rejected individual premise produces `fact_check_rejected` with the same diagnostic fields. Malformed JSON uses the root path `$`. The diagnostics contain no rejected model text or values. Validation uses only in-memory facts from the current run and makes no provider calls or writes. The investigation status describes execution and evidence sufficiency. [Phase 4 integrated validation](docs/phase-3-agent-loop.md#phase-4-integrated-validation)
 
 Ollama is an explicitly selected local REST adapter for Phase 3. Its defaults are a configurable 8,192-token context and temperature 0. The application permits an explicit output budget up to 32,768 tokens, with provider-specific configuration checks at the CLI boundary. The CLI composes Ollama with the same investigation service, tool executor and final-output contract. The adapter owns the local HTTP exchange, model capability checks, ordered message replay and native call identifiers. The application retains authorization and evidence validation. Ollama tool selection and context guarantees are recorded in the [local adapter contract](docs/phase-3-agent-loop.md#local-ollama-adapter).
 
@@ -135,7 +135,27 @@ The final three capabilities use structured action proposals followed by determi
 A final result includes the listing ID, verifiable observations with supporting evidence IDs, hypotheses, recommendations, uncertainties, a review reason if applicable and an optional follow-up proposal. Validate whether cited evidence supports each conclusion. LLM confidence scores alone cannot authorize actions.
 
 ## 7. Persistence, scheduling and 24/7 operation
-Use SQLite with explicit versioned schema migrations, foreign keys, short transactions, busy timeout and WAL where supported. Store timestamps in UTC. Persist investigations, tool evidence, executions and tasks; never store credentials. Keep synthetic dataset separate from evaluation labels at the access layer.
+Use SQLite with explicit versioned schema migrations, foreign keys, short transactions, busy timeout and WAL where supported. Store timestamps in UTC. Keep synthetic data separate from evaluation labels at the access layer.
+
+### Phase 5.1 — Persistent investigation storage
+
+The CLI injects an [InvestigationStore](src/marketplace_agent/application/interfaces/investigation_store.py) into the application service. The [SQLite adapter](src/marketplace_agent/infrastructure/persistence/investigations.py) owns a separate file next to the marketplace. Its application ID and schema version distinguish it from the seed database. The six tools keep their read-only marketplace connection. The model cannot read history or request writes. Diagnostic runners can omit the store.
+
+After provider cleanup and result validation, one short `BEGIN IMMEDIATE` transaction commits the terminal snapshot across three tables or rolls it all back.
+
+| Table | Content |
+|---|---|
+| `executions` | Unique run ID, dataset fingerprint, listing, UTC recording time, SLA, sample minimum, provider, model, elapsed time, stop reason, counters, reported usage and normalized failure details |
+| `investigation_evidence` | Ordered scoped excerpts and cached aliases. A composite foreign key resolves each alias within the same run. |
+| `investigations` | Structured JSON for facts including the window, analysis and uncertainties, hypotheses and recommendations under `interpretation`, and aligned `decision_validation` results |
+
+The service checks citations and premises before saving. Unsupported and inconclusive proposals retain their status for inspection. Storage grants no action authority. A scoped failure retains any evidence collected before termination and leaves missing analysis or validation null. Requests rejected before scope resolution create no history. The elapsed time covers the investigation through finalization, excluding the subsequent database write.
+
+The repository serializes competing writes before checking the unique run ID and SHA-256 digest of the durable fields. An identical replay succeeds without writing another row. A different snapshot or scope with the same ID raises a conflict. A fresh invocation creates another run, even for the same listing and window. Both history queries require the seed receipt fingerprint and listing ID. The repository orders entries by insertion sequence. The fingerprint identifies the seed snapshot and is not recomputed on every run.
+
+Committed records survive process restarts. In-flight work, provider conversations, prompts, credentials, tool arguments, full conversation bodies, trace events and diagnostic captures stay outside history. There is no automatic history retrieval, interrupted-run resumption or follow-up execution in this increment.
+
+### Planned actions and scheduling
 
 Persist follow-ups in Phase 5 as tasks with a due time and a unique idempotency key. Phase 6 adds worker consumption, atomic claims with leases, expiration and recovery. Task lifecycle: pending -> running -> succeeded; transient failure -> pending with next due time; exhausted/permanent failure -> failed (reviewable). Track attempts and use claim token/fencing checks to prevent stale workers committing results. Persist result and terminal task state atomically where feasible. At-least-once execution is acceptable; duplicate business effects are not. No transaction should remain open during a model call.
 

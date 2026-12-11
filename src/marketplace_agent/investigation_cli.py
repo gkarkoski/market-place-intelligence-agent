@@ -1,4 +1,4 @@
-"""CLI composition for a bounded, read-only marketplace investigation."""
+"""Compose scoped marketplace reads and separate local investigation history."""
 
 import argparse
 import sqlite3
@@ -15,6 +15,7 @@ from marketplace_agent.application.agent.contracts import (
     InvalidInvestigationBudget, InvestigationBudget, InvestigationRequest, StopReason,
 )
 from marketplace_agent.application.agent.service import MAX_COLLECTION_ROUNDS, InvestigationService
+from marketplace_agent.application.interfaces.investigation_store import InvestigationStorageError
 from marketplace_agent.application.interfaces.llm import LlmProvider, ProviderError, ProviderErrorCode, ProviderStage
 from marketplace_agent.application.interfaces.marketplace import DatasetConflict
 from marketplace_agent.application.marketplace_queries import default_window
@@ -28,6 +29,7 @@ from marketplace_agent.domain.metrics import (
     DEFAULT_MIN_COMPARABLES, DEFAULT_RESPONSE_HOURS, MetricsWindow, utc_midnight,
 )
 from marketplace_agent.infrastructure.persistence.investigation_reads import SQLiteInvestigationReader
+from marketplace_agent.infrastructure.persistence.investigations import SQLiteInvestigationStore
 from marketplace_agent.infrastructure.llm.ollama import OllamaProvider
 from marketplace_agent.infrastructure.persistence.marketplace import SQLiteMarketplace, dataset_fingerprint
 from marketplace_agent.infrastructure.persistence.sqlite import connect
@@ -62,7 +64,8 @@ def add_investigation_command(subparsers: argparse._SubParsersAction) -> None:
     parser = subparsers.add_parser("investigate", help="Investigate one listing with scoped read tools.",
                                   allow_abbrev=False)
     parser.add_argument("--listing-id", required=True)
-    parser.add_argument("--db", type=Path, default=_DEFAULT_DB)
+    parser.add_argument("--db", type=Path, default=_DEFAULT_DB,
+                        help="Read-only dataset. Results are saved beside it in <db>.investigations.sqlite3.")
     parser.add_argument("--start", type=date.fromisoformat)
     parser.add_argument("--end", type=date.fromisoformat)
     parser.add_argument("--as-of", type=_parse_cutoff)
@@ -187,9 +190,13 @@ def run_investigation(args: argparse.Namespace) -> int:
                 if (receipt.fingerprint != SYNTHETIC_BASELINE_FINGERPRINT
                         or dataset_fingerprint(connection, receipt.identity) != SYNTHETIC_BASELINE_FINGERPRINT):
                     return _reject_configuration(args, "Text capture requires the verified original synthetic snapshot.")
+            history = SQLiteInvestigationStore(args.db.with_name(args.db.name + ".investigations.sqlite3"))
             service = InvestigationService(reader, factory, provider=args.provider, model=args.model,
-                                           collection_rounds=args.collection_rounds)
+                                           collection_rounds=args.collection_rounds, store=history)
             result = service.investigate(request)
+    except InvestigationStorageError:
+        print("Investigation failed (history_unavailable). Could not confirm durable storage.", file=sys.stderr)
+        return 1
     except (OSError, sqlite3.Error, DatasetConflict):
         print("Investigation failed (database_unavailable). A readable, compatible database is required.", file=sys.stderr)
         return 1

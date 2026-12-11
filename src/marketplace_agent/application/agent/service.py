@@ -23,6 +23,7 @@ from marketplace_agent.application.agent.synthesis_facts import prepare_synthesi
 from marketplace_agent.application.interfaces.investigation_reads import (
     ConversationPosition, InvestigationReadError, InvestigationReader,
 )
+from marketplace_agent.application.interfaces.investigation_store import InvestigationRecord, InvestigationStore
 from marketplace_agent.application.interfaces.llm import (
     ContinuationRef, FinishReason, JsonObject, JsonValue, LlmMessage, LlmProvider, LlmRequest, LlmResponse, ProviderDiagnostic,
     ProviderError, ProviderErrorCode, ProviderStage, TokenUsage, ToolCall, ToolChoice, ToolResult,
@@ -214,6 +215,7 @@ class InvestigationService:
         registry: ToolRegistry | None = None,
         validation_feedback: Callable[[str, ArgumentValidation], JsonObject] | None = actionable_validation_feedback,
         collection_rounds: int | None = None,
+        store: InvestigationStore | None = None,
     ) -> None:
         if collection_rounds is not None and (type(collection_rounds) is not int or not 1 <= collection_rounds <= MAX_COLLECTION_ROUNDS):
             raise ValueError(f"collection_rounds must be in [1, {MAX_COLLECTION_ROUNDS}].")
@@ -226,6 +228,7 @@ class InvestigationService:
         self._registry = registry
         self._validation_feedback = validation_feedback
         self._collection_rounds = collection_rounds
+        self._store = store
 
     def investigate(self, request: InvestigationRequest) -> InvestigationResult:
         run = _Run(request, self._reader, self._clock, self._system_instruction,
@@ -309,12 +312,17 @@ class InvestigationService:
         retry_after = provider_error.retry_after_seconds if provider_error else None
         if retry_after is not None and (not isfinite(retry_after) or retry_after < 0):
             retry_after = None
-        return InvestigationResult(
+        result = InvestigationResult(
             run.id, request.listing_id, self._provider, self._model, reason, run.elapsed_ms(), analysis,
             evidence_status, tuple(run.evidence.values()), run.counters(), run.usage(),
             tuple(run.events), error_code, provider_error.retryable if provider_error else None, retry_after,
             facts=facts, interpretation=interpretation if analysis is not None else None, decision_validation=validation,
         )
+        if self._store is not None and run.scope is not None:
+            self._store.save(InvestigationRecord(
+                run.dataset_fingerprint, run.scope.response_hours, run.scope.minimum_sample, result,
+            ))
+        return result
 
 
 class _Run:
@@ -342,6 +350,7 @@ class _Run:
         self.system_instruction = system_instruction
         self.validation_feedback = validation_feedback
         self.scope: InvestigationScope | None = None
+        self.dataset_fingerprint: str
         self.executor: ToolExecutor
 
     def remaining(self) -> float:
@@ -370,7 +379,9 @@ class _Run:
     def prepare(self, *, collection_rounds: int | None) -> LlmRequest:
         self.record("scope", "resolving")
         self.check_deadline()
-        reference = self.reader.dataset_receipt().identity.reference_date
+        receipt = self.reader.dataset_receipt()
+        self.dataset_fingerprint = receipt.fingerprint
+        reference = receipt.identity.reference_date
         self.check_deadline()
         window = self.request.window or default_window(reference)
         if window.as_of > utc_midnight(reference):

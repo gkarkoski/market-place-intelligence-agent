@@ -12,6 +12,7 @@ flowchart LR
     T --> R[InvestigationReader]
     R --> D[(Read-only SQLite)]
     S --> O[Analysis, evidence, counters and trace]
+    S -->|Phase 5.1 terminal snapshot| H[(Separate SQLite history)]
 ```
 
 The read `Protocol` serves the same architectural purpose as a repository interface injected into a .NET application service. The protocol is structural, so a compatible test double can implement its methods without inheriting from an infrastructure base class. The CLI acts as the composition root. The SQLite adapter applies explicit SQL projections as one might do with dedicated EF Core read projections or parameterized SQL, selecting exactly the fields and aggregate populations the use case needs.

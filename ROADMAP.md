@@ -47,8 +47,18 @@ The owner authorizes one phase at a time. Phases without a recorded status are p
 **Integrated validation:** the jacket completed with `matched_with_tolerance` for numeric premises. The cavaquinho preserved its synthesis and returned `insufficient_evidence`, with four malformed premises isolated and their affected proposals marked `not_supported`. [Evidence and semantic limitations](docs/phase-3-agent-loop.md#phase-4-integrated-validation)
 
 ## Phase 5 — Persistent memory and internal actions
+**Status:** in progress. Only Phase 5.1 is authorized. The [local benchmarks](docs/phase-3-agent-loop.md#local-model-benchmarks-after-phase-4) informed the preference for `qwen3:8b`. Explicit selection remains mandatory, with `qwen2.5:7b` available as an alternative.
+
 **Deliverables:** store executions, evidence, investigations, recommendations and human review records; retrieve previous investigations; persist approved follow-up proposals as tasks with a due time and an idempotency key; transactional idempotent writes. CLI review listing and history retrieval.
 **Acceptance:** restart retains history; duplicate execution/task does not duplicate business effects; invalid proposals rejected; history scoped to listing; no vector database unless separately approved. Explain working state versus persistent memory.
+
+### Phase 5.1 — Persistent Investigation Storage
+
+**Status:** approved (completed). The CLI saves scoped terminal results in a separate SQLite file. Offline checks cover restart recovery, dataset and listing isolation, concurrent replay, conflicting IDs, rollback and failed synthesis. See the [storage contract](ARCHITECTURE.md#phase-51--persistent-investigation-storage).
+
+**Scope:** executions, evidence, deterministic facts, analysis, hypotheses, recommendations and validation outcomes. The marketplace remains read-only during investigation. Automatic recall, review records, follow-up tasks, workers and API delivery remain pending.
+
+**Verification:** 383 offline tests passed and 11 opt-in loopback tests were skipped. A separate Python process recovered the Fake provider's completed price investigation and all three evidence entries after the CLI exited, using a temporary copy of the seed database. The original dataset and evaluation file retained their SHA-256 hashes.
 
 ## Phase 6 — Proactive scheduler and worker (24/7 design)
 **Deliverables:** scheduler for periodic deterministic candidate scans and task creation without LLM calls; worker to consume the durable SQLite queue and process investigations and due follow-ups; atomic claims, leases, expiration, fencing, recovery, bounded retries and graceful shutdown; CLI scan and worker commands. Single worker initially.

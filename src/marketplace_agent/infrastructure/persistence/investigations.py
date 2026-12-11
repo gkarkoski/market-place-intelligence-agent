@@ -1,0 +1,190 @@
+"""Append-only, listing-scoped history in a separate SQLite database."""
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, replace
+from datetime import UTC, datetime
+from hashlib import sha256
+from json import dumps, loads
+from pathlib import Path
+
+from marketplace_agent.application.interfaces.investigation_store import (
+    InvestigationConflict, InvestigationRecord, InvestigationStorageError,
+)
+from marketplace_agent.application.interfaces.llm import JsonObject
+from marketplace_agent.infrastructure.persistence.sqlite import connect, write_transaction
+
+_APPLICATION_ID = 0x4D494148  # MIAH
+_MIGRATIONS = ((
+    """CREATE TABLE executions (
+        sequence INTEGER PRIMARY KEY,
+        run_id TEXT NOT NULL UNIQUE,
+        record_digest TEXT NOT NULL,
+        dataset_fingerprint TEXT NOT NULL CHECK (length(dataset_fingerprint) = 64),
+        listing_id TEXT NOT NULL,
+        recorded_at TEXT NOT NULL,
+        response_hours INTEGER NOT NULL CHECK (response_hours > 0),
+        minimum_sample INTEGER NOT NULL CHECK (minimum_sample > 0),
+        provider TEXT NOT NULL,
+        model TEXT,
+        stop_reason TEXT NOT NULL,
+        elapsed_ms REAL NOT NULL CHECK (elapsed_ms >= 0),
+        evidence_status TEXT NOT NULL,
+        counters TEXT NOT NULL CHECK (json_valid(counters)),
+        usage TEXT NOT NULL CHECK (json_valid(usage)),
+        error_code TEXT,
+        retryable INTEGER CHECK (retryable IN (0, 1)),
+        retry_after_seconds REAL CHECK (retry_after_seconds >= 0)
+    )""",
+    "CREATE INDEX listing_history ON executions(dataset_fingerprint, listing_id, sequence DESC)",
+    """CREATE TABLE investigation_evidence (
+        run_id TEXT NOT NULL REFERENCES executions(run_id),
+        position INTEGER NOT NULL CHECK (position >= 0),
+        call_id TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        original_call_id TEXT NOT NULL,
+        excerpt TEXT CHECK (excerpt IS NULL OR json_valid(excerpt)),
+        PRIMARY KEY (run_id, call_id),
+        UNIQUE (run_id, position),
+        FOREIGN KEY (run_id, original_call_id) REFERENCES investigation_evidence(run_id, call_id),
+        CHECK ((call_id = original_call_id) = (excerpt IS NOT NULL))
+    )""",
+    """CREATE TABLE investigations (
+        run_id TEXT NOT NULL PRIMARY KEY REFERENCES executions(run_id),
+        facts TEXT NOT NULL CHECK (json_valid(facts)),
+        analysis TEXT CHECK (analysis IS NULL OR json_valid(analysis)),
+        interpretation TEXT CHECK (interpretation IS NULL OR json_valid(interpretation)),
+        decision_validation TEXT CHECK (decision_validation IS NULL OR json_valid(decision_validation)),
+        CHECK ((analysis IS NULL) = (decision_validation IS NULL)),
+        CHECK (interpretation IS NULL OR analysis IS NOT NULL)
+    )""",
+),)
+
+
+def _schema(connection: sqlite3.Connection, *, writable: bool) -> None:
+    app_id = connection.execute("PRAGMA application_id").fetchone()[0]
+    version = connection.execute("PRAGMA user_version").fetchone()[0]
+    if writable and app_id == version == 0:
+        if connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+            raise InvestigationStorageError("Unrecognized history database.")
+        connection.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
+    elif app_id != _APPLICATION_ID or not 1 <= version <= len(_MIGRATIONS):
+        raise InvestigationStorageError("Incompatible history database.")
+    if not writable and version != len(_MIGRATIONS):
+        raise InvestigationStorageError("History migration required.")
+    for number, statements in enumerate(_MIGRATIONS[version:], start=version + 1):
+        for statement in statements:
+            connection.execute(statement)
+        connection.execute(f"PRAGMA user_version = {number}")
+
+
+def _json(value: object) -> str:
+    return dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _optional_json(value: object) -> str | None:
+    return None if value is None else _json(value)
+
+
+def _load(connection: sqlite3.Connection, fingerprint: str, listing_id: str, run_id: str) -> JsonObject | None:
+    row = connection.execute(
+        """SELECT e.*, i.facts, i.analysis, i.interpretation, i.decision_validation
+           FROM executions e JOIN investigations i USING (run_id)
+           WHERE dataset_fingerprint = ? AND listing_id = ? AND run_id = ?""",
+        (fingerprint, listing_id, run_id),
+    ).fetchone()
+    if row is None:
+        return None
+    result = dict(row)
+    del result["sequence"]
+    del result["record_digest"]
+    if result["retryable"] is not None:
+        result["retryable"] = bool(result["retryable"])
+    for key in ("usage", "counters", "facts", "analysis", "interpretation", "decision_validation"):
+        if result[key] is not None:
+            result[key] = loads(result[key])
+    evidence = connection.execute(
+        """SELECT call_id, tool, original_call_id, excerpt FROM investigation_evidence
+           WHERE run_id = ? ORDER BY position""", (run_id,),
+    )
+    result["evidence"] = [
+        {**item, "excerpt": loads(item["excerpt"]) if item["excerpt"] is not None else None}
+        for item in evidence
+    ]
+    return result
+
+
+class SQLiteInvestigationStore:
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    @contextmanager
+    def _open(self, *, writable: bool = False) -> Iterator[sqlite3.Connection]:
+        try:
+            with connect(self._path, writable=writable) as connection:
+                if writable:
+                    with write_transaction(connection):
+                        _schema(connection, writable=True)
+                    connection.execute("PRAGMA journal_mode = WAL").fetchone()
+                else:
+                    _schema(connection, writable=False)
+                yield connection
+        except (OSError, sqlite3.Error, ValueError) as error:
+            raise InvestigationStorageError("Investigation history unavailable.") from error
+
+    def save(self, record: InvestigationRecord) -> bool:
+        result = record.result
+        # Trace events and provider-specific diagnostic captures are transient.
+        data = asdict(replace(result, trace=()))
+        del data["trace"]
+        data.update(dataset_fingerprint=record.dataset_fingerprint, response_hours=record.response_hours,
+                    minimum_sample=record.minimum_sample)
+        digest = sha256(_json(data).encode("utf-8")).hexdigest()
+        with self._open(writable=True) as connection, write_transaction(connection):
+            previous = connection.execute(
+                "SELECT record_digest FROM executions WHERE run_id = ?", (result.run_id,),
+            ).fetchone()
+            if previous is not None:
+                if previous["record_digest"] != digest:
+                    raise InvestigationConflict("Conflicting investigation run ID.")
+                return False
+            connection.execute(
+                """INSERT INTO executions (
+                       run_id, record_digest, dataset_fingerprint, listing_id, recorded_at, response_hours, minimum_sample,
+                       provider, model, stop_reason, elapsed_ms, evidence_status, counters, usage,
+                       error_code, retryable, retry_after_seconds
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (result.run_id, digest, record.dataset_fingerprint, result.listing_id, datetime.now(UTC).isoformat(),
+                 record.response_hours, record.minimum_sample, result.provider, result.model, result.stop_reason,
+                 result.elapsed_ms, result.evidence_status, _json(data["counters"]), _json(data["usage"]),
+                 result.error_code, result.retryable, result.retry_after_seconds),
+            )
+            connection.executemany(
+                """INSERT INTO investigation_evidence
+                   (run_id, position, call_id, tool, original_call_id, excerpt) VALUES (?, ?, ?, ?, ?, ?)""",
+                ((result.run_id, index, ref.call_id, ref.tool, ref.original_call_id, _optional_json(ref.excerpt))
+                 for index, ref in enumerate(result.evidence)),
+            )
+            connection.execute(
+                """INSERT INTO investigations (run_id, facts, analysis, interpretation, decision_validation)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (result.run_id, _json(data["facts"]), _optional_json(data["analysis"]),
+                 _optional_json(data["interpretation"]), _optional_json(data["decision_validation"])),
+            )
+        return True
+
+    def get(self, dataset_fingerprint: str, listing_id: str, run_id: str) -> JsonObject | None:
+        if not self._path.exists():
+            return None
+        with self._open() as connection:
+            return _load(connection, dataset_fingerprint, listing_id, run_id)
+
+    def list_run_ids(self, dataset_fingerprint: str, listing_id: str) -> tuple[str, ...]:
+        if not self._path.exists():
+            return ()
+        with self._open() as connection:
+            return tuple(row[0] for row in connection.execute(
+                """SELECT run_id FROM executions WHERE dataset_fingerprint = ? AND listing_id = ?
+                   ORDER BY sequence DESC""", (dataset_fingerprint, listing_id),
+            ))

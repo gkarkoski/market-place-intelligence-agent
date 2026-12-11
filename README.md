@@ -2,7 +2,7 @@
 
 I built this project to explore how an agent can investigate conversion bottlenecks in a marketplace. A low contact rate can coincide with incomplete listing details, atypical asking prices, slow replies or limited data coverage. I use a fictional Brazilian marketplace to test how the agent gathers evidence, proposes explanations and communicates uncertainty.
 
-The CLI runs a read-only investigation against a reproducible synthetic SQLite dataset. I use a shared provider contract for Fake, Ollama and Gemini. The model chooses which permitted reads to request. The application fixes the scope, checks the budgets and validates each tool call before execution.
+The CLI reads a reproducible synthetic marketplace and saves each scoped investigation in a separate SQLite history file. I use a shared provider contract for Fake, Ollama and Gemini. The model chooses which permitted reads to request. The application fixes the scope, checks the budgets and validates each tool call before execution.
 
 ## Architecture
 
@@ -64,6 +64,7 @@ flowchart TD
 
     FACTS -->|Structured facts| RESULT["Facts, Analysis, Evidence, Decision Validation and Optional Trace"]
     REVIEW --> RESULT
+    RESULT -->|Save terminal result| HISTORY[("SQLite investigation history")]
 classDef orchestration fill:#c2410c,stroke:#fb923c,color:#ffffff,stroke-width:1.5px;
     classDef collection fill:#17365d,stroke:#60a5fa,color:#dbeafe,stroke-width:1.5px;
     classDef deterministic fill:#163d2a,stroke:#4ade80,color:#dcfce7,stroke-width:1.5px;
@@ -75,7 +76,7 @@ classDef orchestration fill:#c2410c,stroke:#fb923c,color:#ffffff,stroke-width:1.
     class COLLECTION,TOOLS collection;
     class FACTS,VALIDATION,SUFFICIENCY,REVIEW deterministic;
     class SYNTHESIS,PROVIDER,OLLAMA,GEMINI,FAKE llm;
-    class DB storage;
+    class DB,HISTORY storage;
     class CLI,RESULT io;
 
     style SERVICE fill:#64748b,fill-opacity:0.06,stroke:#64748b,stroke-width:1.5px,stroke-dasharray:5 5
@@ -92,7 +93,7 @@ classDef orchestration fill:#c2410c,stroke:#fb923c,color:#ffffff,stroke-width:1.
 
 - `domain` owns marketplace entities, date windows and metric definitions.
 - `application` owns the investigation phases, provider contracts, tool validation and sufficiency check. The same budgets apply through collection and synthesis.
-- `infrastructure` handles SQLite reads, provider transport and conversation replay. Dedicated synthesis starts a fresh conversation with the same Ollama model and receives the scope and prepared facts.
+- `infrastructure` handles SQLite reads, transactional history storage, provider transport and conversation replay. Dedicated synthesis starts a fresh conversation with the same Ollama model and receives the scope and prepared facts.
 - The six read tools cover listing attributes, listing metrics, comparable asking prices, seller metrics, conversation excerpts and category aggregates. The provisional analysis contains a summary, evidence IDs and uncertainties.
 
 See the [architecture](ARCHITECTURE.md), [metric definitions](docs/phase-2-data-model.md#metric-definitions) and [agent implementation](docs/phase-3-agent-loop.md).
@@ -134,6 +135,26 @@ These examples use scripted model turns and actual SQLite reads. Read `facts` fo
 
 `decision_validation.model_text_status` marks the prose as inconclusive. The written conclusion, causal claims and the suitability of actions still require review. Exit code `0` indicates operational completion, with evidence sufficiency checked in dedicated synthesis. Other operational stops exit with `1`, and invalid input or scope exits with `2`. With `--trace`, `ended_with_open_gap` identifies a collection stop that left an assessment gap. `fact_check_rejected` identifies an isolated invalid premise, and `invalid_final` identifies a rejected synthesis. Both rejection events provide a diagnostic code and a field path. Unreported token usage remains unknown.
 
+### Inspect saved investigations
+
+The examples above create `data/marketplace.sqlite3.investigations.sqlite3` beside the read-only dataset. With a custom `--db`, the CLI appends `.investigations.sqlite3` to that filename. The directory must be writable. To inspect a saved result from another process after the offline price example, run this from the repository root.
+
+```powershell
+@'
+from json import dumps
+from pathlib import Path
+from marketplace_agent.infrastructure.persistence.investigations import SQLiteInvestigationStore
+from marketplace_agent.infrastructure.synthetic.marketplace import SYNTHETIC_BASELINE_FINGERPRINT as fp
+
+store = SQLiteInvestigationStore(Path("data/marketplace.sqlite3.investigations.sqlite3"))
+listing = "038d4d5ec7475cf6979005a6438108d3"
+ids = store.list_run_ids(fp, listing)
+print(dumps(store.get(fp, listing, ids[0]), indent=2) if ids else "No saved runs")
+'@ | .\.venv\Scripts\python.exe -X utf8 -
+```
+
+Each new CLI investigation gets a fresh `run_id`. Replaying the same terminal record leaves its original timestamp, evidence and decisions intact. Reusing its ID for a different result fails. The application also records scoped failures and insufficient evidence. A storage failure exits with code 1 and `history_unavailable`. The model has no history tool and receives no previous investigations. See the [storage contract](ARCHITECTURE.md#phase-51--persistent-investigation-storage).
+
 ## Providers
 
 | Provider | Setup and use |
@@ -173,7 +194,7 @@ I ran the smoke test with `gemini-3.1-flash-lite` and got `Provider smoke passed
 
 ## Security and operational limits
 
-- Reads are scoped to one application-authorized listing, seller, category, comparable product family and UTC window. SQLite opens in read-only mode. Listing text and tool results are treated as untrusted data.
+- Reads are scoped to one application-authorized listing, seller, category, comparable product family and UTC window. The marketplace connection opens in read-only mode. Only the application writes to the separate history file. Listing text and tool results are treated as untrusted data.
 - Invalid arguments are rejected before reads. The model receives sanitized feedback describing which arguments are accepted. The trace shows logical call IDs, counts, timings and normalized diagnostics. Raw prompts, tool argument values and credentials stay out of it.
 - The default investigation permits eight model turns and 12 admitted tool calls. The cooperative deadline is 120 seconds, with each request limited to at most 20 seconds. The default output budget is 1,024 tokens per generation, each tool result is limited to 4,096 bytes and application context to 32,768 bytes. The Ollama CLI accepts explicit output budgets up to 32,768 tokens when the configured window is larger. The application byte budget and model context window are independent.
 - Ollama uses `truncate:false` and `shift:false`. A provider error stops the run with the available diagnostics. Calls require explicit live selection. The application uses one provider and model per run.
